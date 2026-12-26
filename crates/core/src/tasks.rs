@@ -121,15 +121,19 @@ pub struct Shortcut {
 /// stays as it is.
 pub fn mend(pins: &[String], shortcuts: &[Shortcut], apps: &[(&str, &str)]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
-    for p in pins {
-        let known = apps.iter().any(|a| a.0 == p);
-        let shortcut = shortcuts.iter().find(|s| s.id == *p);
+    // On Windows 10 the Explorer link target may be a translated display name.
+    // Also repair pins saved by builds that mistook that name for a program.
+    let explorer = shortcuts.iter().find(|s| s.id.eq_ignore_ascii_case(EXPLORER));
+    for pin in pins {
+        let p = if pin.eq_ignore_ascii_case(EXPLORER) || explorer.is_some_and(|s| !pin.is_empty() && (pin == &s.program || pin == &s.file)) { EXPLORER } else { pin.as_str() };
+        let known = p == EXPLORER || apps.iter().any(|a| a.0 == p);
+        let shortcut = shortcuts.iter().find(|s| s.id == p);
         let exe = if p.contains(":\\") { p } else { shortcut.map_or("", |s| &s.program) };
         let app = if known { None } else { match_app("", exe, apps) };
         let id = match app {
             Some(i) => apps[i].0,
             None if known || apps.is_empty() => p,
-            None if exe.is_empty() => shortcut.map_or(p, |s| &s.file),
+            None if exe.is_empty() => shortcut.map_or(p, |s| s.file.as_str()),
             None => exe,
         };
         let id = id.to_string();
@@ -195,6 +199,19 @@ mod tests {
         assert_eq!(match_app("", r"C:\Steam\steamapps\common\World\steamworld.exe", &apps), None, "a game is not Steam");
         assert_eq!(match_app("", r"C:\Steam\steamreport.exe", &apps), None, "next to the app, not below it");
         assert_eq!(match_app("", r"C:\P\Other\gopher.exe", &apps), None, "too short a name to go by");
+    }
+    #[test]
+    fn explorer_display_names_are_never_launch_targets() {
+        let apps = [("Notes", ""), (EXPLORER, r"D:\Windows\explorer.exe")];
+        let shortcut = Shortcut { id: EXPLORER.into(), program: "Проводник".into(), file: r"D:\Pins\File Explorer.lnk".into() };
+        let pins = s(&["Notes", EXPLORER, "Проводник", &shortcut.file, "microsoft.windows.explorer"]);
+        for catalog in [&apps[..1], &apps[..], &[]] {
+            assert_eq!(mend(&pins, std::slice::from_ref(&shortcut), catalog), s(&["Notes", EXPLORER]));
+        }
+        let win = match_app("", r"D:\Windows\explorer.exe", &apps).unwrap();
+        let grouped = arrange(&mut vec![], &s(&[EXPLORER]), &[(9, apps[win].0.into())], &[]);
+        assert_eq!(grouped.len(), 1);
+        assert!(grouped[0].pinned && grouped[0].windows == [9]);
     }
     #[test]
     fn pins_that_cannot_be_started_are_exchanged() {

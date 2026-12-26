@@ -102,7 +102,8 @@ pub fn reg_text(root: HKEY, path: &str, name: &str) -> Option<String> {
 }
 /// Live host backdrop blur requires Windows 11 (build 22000+).
 pub fn win11() -> bool {
-    reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").and_then(|s| s.parse::<u32>().ok()).is_some_and(|b| b >= 22000)
+    static MODERN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODERN.get_or_init(|| reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").and_then(|s| s.parse::<u32>().ok()).is_some_and(|b| b >= 22000))
 }
 pub fn reg_set_text(root: HKEY, path: &str, name: &str, value: &str) -> Result<()> {
     let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
@@ -146,6 +147,10 @@ pub struct SystemLook {
     /// The accent colour of Windows as `0xrrggbb`. Programs with moving wallpapers can keep it in step with the picture.
     pub accent: Option<u32>,
 }
+pub fn russian_ui() -> bool {
+    unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x19 }
+}
+
 pub fn system_look() -> SystemLook {
     const P: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
     unsafe {
@@ -186,7 +191,7 @@ pub fn monitors() -> Vec<Monitor> {
             if GetMonitorInfoW(m, &mut i as *mut _ as _).as_bool() {
                 let (mut dx, mut dy) = (96, 96);
                 let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-                let r = i.monitorInfo.rcMonitor;
+                let r = i.monitorInfo.rcWork; // Keep room for Explorer on every edge.
                 out.push(Monitor {
                     id: m.0 as isize,
                     name: text(&i.szDevice),

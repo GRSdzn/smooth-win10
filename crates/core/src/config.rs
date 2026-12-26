@@ -53,9 +53,11 @@ choice!(Glass { Live, Wallpaper, Solid });
 choice!(Theme { Dark, Light, Auto });
 choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
+choice!(IconEffect { Lift, Pulse, Jump, Off });
+choice!(AppIndicator { Line, Dot, Off });
 choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
-choice!(Lang { Auto, En, Pl });
+choice!(Lang { Auto, En, Pl, Ru });
 choice!(Size { Normal, Small, Large, Larger });
 choice!(Engine { Google, DuckDuckGo, Bing, Brave });
 
@@ -160,6 +162,7 @@ pub struct Look {
     /// `#rrggbb`; empty follows the wallpaper.
     pub accent: String,
     pub font: String,
+    pub animations: bool,
     pub style: MotionStyle,
     pub speed: MotionSpeed,
     pub marquee: bool,
@@ -181,6 +184,25 @@ pub struct Bar {
     pub reserve_space: bool,
     /// App icon size in device-independent pixels.
     pub icon_size: f32,
+    pub fit_taskbar: bool,
+    pub float_on_desktop: bool,
+    pub resume_after_tray: bool,
+    pub slot: u8,
+    pub hover_lift: u8,
+    pub icon_effect: IconEffect,
+    pub animate_launch: bool,
+    pub indicator: AppIndicator,
+    pub highlight_active: bool,
+    pub minimize: bool,
+    pub previews: bool,
+    pub preview_ms: u64,
+    pub show_date: bool,
+    pub show_volume: bool,
+    pub show_language: bool,
+    pub show_media: bool,
+    /// Allow local audio level analysis when the media widget is visible.
+    pub visualizer: bool,
+    pub stats_seconds: u64,
     pub magnify: bool,
     pub middle_click_closes: bool,
     pub labels: bool,
@@ -195,6 +217,11 @@ pub struct Bar {
 }
 
 impl Bar {
+    /// Allow enough room for adjacent magnified icons, including the widest artwork.
+    pub fn slot_width(&self) -> f32 {
+        (self.slot as f32).max(if self.magnify { (self.icon_size * 1.2 + 2.0).ceil() } else { 0.0 })
+    }
+
     pub fn toggle_tray_pin(&mut self, key: &str) {
         if self.tray_pins.iter().any(|k| k == key) {
             self.tray_pins.retain(|k| k != key);
@@ -236,6 +263,10 @@ pub struct WeatherCfg {
 #[serde(default)]
 pub struct SearchCfg {
     pub engine: Engine,
+    pub web: bool,
+    pub show_name: bool,
+    pub columns: u8,
+    pub rows: u8,
     pub files: bool,
     pub recent: bool,
     /// Every app below the pins in Start; without it the search still finds them.
@@ -289,7 +320,7 @@ pub struct Ai {
 impl Default for General {
     fn default() -> Self {
         Self {
-            language: Lang::Auto,
+            language: Lang::Ru,
             name: String::new(),
             size: Size::Normal,
             replace_taskbar: true,
@@ -312,6 +343,7 @@ impl Default for Look {
             tint: 0.62,
             accent: String::new(),
             font: String::new(),
+            animations: true,
             style: MotionStyle::Springy,
             speed: MotionSpeed::Normal,
             marquee: true,
@@ -324,14 +356,32 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
+            order: vec![Cpu, Pill, Apps, Status],
             all_screens: true,
             apps_on: AppsOn::Everywhere,
-            floating_panels: false,
+            floating_panels: true,
             hide: Hide::Never,
             reserve_space: true,
             icon_size: 26.0,
-            magnify: true,
+            fit_taskbar: true,
+            float_on_desktop: true,
+            resume_after_tray: false,
+            slot: 42,
+            hover_lift: 4,
+            icon_effect: IconEffect::Lift,
+            animate_launch: true,
+            indicator: AppIndicator::Line,
+            highlight_active: false,
+            minimize: true,
+            previews: true,
+            preview_ms: 450,
+            show_date: true,
+            show_volume: false,
+            show_language: true,
+            show_media: true,
+            visualizer: false,
+            stats_seconds: 2,
+            magnify: false,
             middle_click_closes: false,
             labels: true,
             disk: DiskShows::Free,
@@ -355,7 +405,7 @@ impl Default for WeatherCfg {
 }
 impl Default for SearchCfg {
     fn default() -> Self {
-        Self { engine: Engine::Google, files: true, recent: true, all_apps: true }
+        Self { engine: Engine::Google, web: true, show_name: true, columns: 6, rows: 3, files: true, recent: true, all_apps: true }
     }
 }
 impl Default for Alerts {
@@ -436,6 +486,20 @@ impl Config {
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
         }
+        if !matches!(self.bar.slot, 38 | 42 | 48) {
+            self.bar.slot = 42;
+        }
+        if !matches!(self.bar.hover_lift, 0 | 2 | 4 | 6) {
+            self.bar.hover_lift = 4;
+        }
+        if !matches!(self.bar.preview_ms, 200 | 450 | 800) {
+            self.bar.preview_ms = 450;
+        }
+        if !matches!(self.bar.stats_seconds, 1 | 2 | 5) {
+            self.bar.stats_seconds = 2;
+        }
+        self.search.columns = self.search.columns.clamp(4, 6);
+        self.search.rows = self.search.rows.clamp(2, 4);
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
     }
@@ -456,6 +520,47 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_uses_the_active_line_unless_the_background_is_requested() {
+        let c = Config::parse("[bar]\nlabels = true");
+        assert!(!c.bar.highlight_active);
+        assert_eq!(c.bar.indicator, AppIndicator::Line);
+        assert!(Config::parse("[bar]\nhighlight_active = true").bar.highlight_active);
+    }
+
+    #[test]
+    fn audio_analysis_is_opt_in_for_new_and_existing_profiles() {
+        for c in [Config::default(), Config::parse("[bar]\nshow_language = false")] {
+            assert!(c.bar.show_media && !c.bar.visualizer);
+        }
+        let c = Config::parse("[bar]\nshow_media = false\nvisualizer = true");
+        assert!(!c.bar.show_media && c.bar.visualizer);
+        assert_eq!(Config::parse(&toml::to_string(&c).unwrap()), c);
+    }
+
+    #[test]
+    fn start_grid_recovers_invalid_sizes_and_reads_old_profiles() {
+        let c = Config::parse("[search]\nall_apps = false");
+        assert!(!c.search.all_apps && c.search.web && c.search.show_name);
+        assert_eq!((c.search.columns, c.search.rows), (6, 3));
+        let c = Config::parse("[search]\ncolumns = 0\nrows = 200\nweb = false\nshow_name = false");
+        assert!(!c.search.web && !c.search.show_name);
+        assert_eq!((c.search.columns, c.search.rows), (4, 4));
+        assert_eq!(Config::parse(&toml::to_string(&c).unwrap()), c);
+    }
+
+    #[test]
+    fn win10_dock_keeps_old_settings_and_bounds_new_ones() {
+        let c = Config::parse("[bar]\nlabels = false\nlift_panels = true\nicon_size = 30.0\npreview_ms = 0\nslot = 1\nstats_seconds = 0\nhover_lift = 200");
+        assert!(!c.bar.labels && c.look.animations && c.bar.fit_taskbar && c.bar.float_on_desktop);
+        assert_eq!((c.bar.preview_ms, c.bar.slot, c.bar.hover_lift, c.bar.stats_seconds), (450, 42, 4, 2));
+        let c = Config::parse("[bar]\nicon_effect = 'pulse'\nslot = 38\nicon_size = 32.0\nmagnify = true\nindicator = 'dot'\npreviews = false\n[look]\nanimations = false");
+        assert_eq!(c.bar.icon_effect, IconEffect::Pulse);
+        assert_eq!(c.bar.indicator, AppIndicator::Dot);
+        assert!(!c.look.animations && !c.bar.previews && c.bar.slot_width() >= 40.0);
+        assert_eq!(Config::parse(&toml::to_string(&c).unwrap()), c);
+    }
     #[test]
     fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
         let mut c = Config::parse("[bar]\nmagnify = false");
@@ -472,7 +577,7 @@ mod tests {
         c.bar.icons.insert("app".into(), "C:\\x.png".into());
         c.weather.town = Some(Town { name: "Łódź".into(), region: "PL".into(), lat: 51.7, lon: 19.4 });
         c.bar.pins = Some(vec!["a".into()]);
-        assert!(!Config::parse("[bar]\nall_screens = false").bar.floating_panels);
+        assert!(Config::parse("[bar]\nall_screens = false").bar.floating_panels);
         c.bar.floating_panels = true;
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }

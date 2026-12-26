@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 
+/// Visible identity of the fork. The internal Windows app ID stays the same.
+pub const PRODUCT: &str = "Smooth Win10";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Where releases come from.
 pub const REPO: &str = "fursonek/smooth";
 /// The file of a release that is the program.
@@ -21,7 +25,10 @@ impl Version {
     }
     /// The one that is running.
     pub fn own() -> Version {
-        Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or_default()
+        // The pre-release suffix belongs to the display string, not to the
+        // triplet used when comparing the versions of published builds.
+        Version::parse(concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), ".", env!("CARGO_PKG_VERSION_PATCH")))
+            .expect("Cargo version fields must fit the Windows version resource")
     }
 }
 impl fmt::Display for Version {
@@ -175,7 +182,8 @@ mod tests {
         for bad in ["", "v", "1.2", "1.2.3.4", "0.3.0-beta", "1.+2.3", "1.2.99999999999"] {
             assert_eq!(v(bad), None, "{bad}");
         }
-        assert_eq!(Version::own().to_string(), env!("CARGO_PKG_VERSION"));
+        assert_eq!(Version::own().to_string(), VERSION.split(['-', '+']).next().unwrap());
+        assert_eq!(Version::parse("v0.1.0-alpha"), None);
     }
     #[test]
     fn a_release() {

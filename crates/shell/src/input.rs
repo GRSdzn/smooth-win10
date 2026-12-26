@@ -114,7 +114,6 @@ impl App {
                 if (x - px).hypot(y - py) > TAKE_DRAG {
                     let (id, slot, place, scale) = (*id, *slot, *place, self.screens[n].scale);
                     self.grab = Grab::None;
-                    self.squeeze(n, slot, false);
                     self.feel(n, slot, place, None);
                     self.point(n, None);
                     self.take_out(id, scale);
@@ -133,11 +132,10 @@ impl App {
                         self.grab = Grab::App(key, h);
                         self.drag_app(n, x);
                     }
-                    (Slot::Bar(i), None) if far > ISLAND_DRAG && *i != Island::Pill && self.shown.panel.is_none() => {
+                    (Slot::Bar(i), None) if far > ISLAND_DRAG && !i.fixed() && self.shown.panel.is_none() => {
                         let i = *i;
                         let place = *place;
                         self.hide_tip();
-                        self.squeeze(n, Slot::Bar(i), false);
                         self.feel(n, Slot::Bar(i), place, None);
                         self.grab = Grab::Island(i);
                         self.drag_island(n, i, x);
@@ -221,7 +219,7 @@ impl App {
         let win = self.screens[n].input;
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
-        let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
+        let over_apps = self.st.cfg.bar.magnify && !self.motion.reduced && matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
         if hit == self.hover {
             if let (true, Some((x, _))) = (over_apps, at) {
                 self.screens[n].lens_to(x);
@@ -233,21 +231,21 @@ impl App {
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
                 let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, None));
-                if let Slot::Bar(i) = slot {
-                    self.screens[k].lift(&self.st, i, false, self.motion);
-                }
-                if slot == Slot::Bar(Island::Apps) {
+                if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.magnify && !self.motion.reduced {
                     self.screens[k].magnify(None, self.motion);
                 }
             }
         }
         if let Some((_, slot, place)) = hit {
             let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
-            if let (Slot::Bar(i), true) = (slot, was.is_none_or(|w| (w.0, w.1) != (win, slot))) {
-                self.screens[n].lift(&self.st, i, true, self.motion);
-            }
-            if over_apps && !matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {
-                self.screens[n].magnify(at.map(|a| a.0), self.motion);
+            if over_apps {
+                if matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {
+                    if let Some((x, _)) = at {
+                        self.screens[n].lens_to(x);
+                    }
+                } else {
+                    self.screens[n].magnify(at.map(|a| a.0), self.motion);
+                }
             }
         }
         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
@@ -269,9 +267,11 @@ impl App {
         self.hide_tip();
         // Whoever has just called the bar is still looking for something, not pointing at it.
         let calling = self.revealed.is_some() && self.screens.iter().any(|s| self.at_edge(s));
-        let rest = if calling { 1000 } else { 450 };
+        let rest = if calling { 1000 } else { self.st.cfg.bar.preview_ms };
         let windows = match &spot {
-            Some((Act::App(id), _)) if matches!(hit, Some((_, Slot::Bar(_), _))) => self.st.tasks.iter().find(|t| t.id == *id).filter(|t| !t.windows.is_empty()).map(|t| t.id.clone()),
+            Some((Act::App(id), _)) if self.st.cfg.bar.previews && matches!(hit, Some((_, Slot::Bar(_), _))) => {
+                self.st.tasks.iter().find(|t| t.id == *id && !t.windows.is_empty()).map(|t| t.id.clone())
+            }
             _ => None,
         };
         if self.soft {
@@ -312,7 +312,7 @@ impl App {
         let Some((s, r)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
         let mon = self.screens[n].m.id;
         if let (Act::App(id), Slot::Bar(_)) = (&s.act, slot) {
-            if self.st.tasks.iter().any(|t| t.id == *id && !t.windows.is_empty()) {
+            if self.st.cfg.bar.previews && !self.st.windows_on(id, mon).is_empty() {
                 if self.soft || self.shown.panel.is_none() {
                     self.open_soft(What::Windows(id.clone()), mon, r);
                 }
@@ -380,9 +380,6 @@ impl App {
                 Grab::Text(*f, slot)
             }
             _ => {
-                if button == Button::Left && matches!(slot, Slot::Bar(_)) {
-                    self.squeeze(n, slot, true);
-                }
                 self.feel(n, slot, place, Some((x, y)));
                 Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take }
             }
@@ -402,15 +399,6 @@ impl App {
     fn is_island(&self, n: usize, slot: Slot) -> bool {
         matches!(slot, Slot::Bar(_)) && matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(_)))
     }
-    /// The glass gives way a little under the finger.
-    fn squeeze(&mut self, n: usize, slot: Slot, down: bool) {
-        let on = if down { self.motion.feedback() } else { self.motion.bounce() };
-        let island = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(i)) if *i != Island::Apps);
-        // Letting go always counts, whatever the island has become since.
-        if !down || island && !self.motion.reduced {
-            let _ = self.screens[n].with(&self.st, self.motion, slot, |_, s| s.glass.press(down, on));
-        }
-    }
 
     fn release(&mut self, h: isize, button: Button, x: i32, y: i32) {
         let Some(n) = self.index(h) else { return };
@@ -423,7 +411,6 @@ impl App {
         win::capture(None);
         match grab {
             Grab::Press { win, slot, place, label, button: b, .. } if win == h && b == button => {
-                self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
@@ -433,7 +420,14 @@ impl App {
                 }
                 let at = At { monitor, slot, from, x, y };
                 match button {
-                    Button::Left => self.act(spot.act, at),
+                    Button::Left => {
+                        if matches!(spot.act, Act::Toggle(What::Start)) {
+                            if let Some(key) = &spot.pic {
+                                self.poke(key, Poke::Select);
+                            }
+                        }
+                        self.act(spot.act, at);
+                    }
                     Button::Right => {
                         // The menu is about this one, so the card next to the results should be too.
                         if let Act::Result(i) = spot.act {
@@ -461,7 +455,6 @@ impl App {
                 }
             }
             Grab::Press { slot, place, .. } => {
-                self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
@@ -484,7 +477,6 @@ impl App {
             Grab::None => {}
             Grab::Press { win, slot, place, .. } => {
                 if let Some(n) = self.index(win) {
-                    self.squeeze(n, slot, false);
                     self.feel(n, slot, place, None);
                 }
             }
@@ -1164,7 +1156,7 @@ impl App {
         }
     }
 
-    /// Beside the pointer, far enough for its shadow not to change the colour being picked.
+    /// Keep the preview clear of the sampled pixel.
     pub fn cursor_tip(&mut self, text: String, x: i32, y: i32) {
         let id = util::monitor_at(x, y);
         let Some(s) = self.screens.iter().find(|s| s.m.id == id) else { return };

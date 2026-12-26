@@ -75,7 +75,9 @@ pub enum Menu {
 pub enum Page {
     General,
     Look,
+    Motion,
     Bar,
+    Dock,
     Home,
     Search,
     Alerts,
@@ -86,7 +88,7 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 13] = [Page::General, Page::Look, Page::Motion, Page::Bar, Page::Dock, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -215,11 +217,13 @@ pub enum Act {
     Autostart(bool),
     ClaudeSetup,
     /// Ask for a new version now.
-    LookForUpdate,
     Update,
     ColorPicker,
     Quit,
-    RestartExplorer,
+    Win10Swap,
+    PreviewIcon,
+    Win10Tray,
+    NextInputLanguage,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -362,6 +366,7 @@ pub struct State {
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
+    pub input_language: (u16, String),
     pub mixer: bool,
     pub net: os::net::Net,
     pub battery: Option<os::power::Battery>,
@@ -452,6 +457,7 @@ impl State {
             cover: None,
             levels: Default::default(),
             sound: Default::default(),
+            input_language: (0, String::new()),
             mixer: false,
             net: Default::default(),
             battery: None,
@@ -537,6 +543,34 @@ impl State {
             }
         }
     }
+    /// A task can be known by an app ID, a shortcut or its program. Ask the
+    /// existing loader for alternatives only after a primary source was tried.
+    pub fn app_icon(&self, id: &str) -> Option<Rc<Bitmap>> {
+        if let Some(icon) = self.cfg.bar.icons.get(id).and_then(|path| self.icon(path)) {
+            return Some(icon);
+        }
+        let tried = self.icons.borrow().contains_key(id);
+        let icon = self.icon(id);
+        if icon.is_some() || !tried {
+            return icon;
+        }
+        let local = |path: &str| path.get(1..3) == Some(":\\") && !path.eq_ignore_ascii_case(id);
+        if let Some(link) = self.shortcuts.iter().find(|p| p.id.eq_ignore_ascii_case(id) || p.program.eq_ignore_ascii_case(id) || p.file.eq_ignore_ascii_case(id)) {
+            for path in [&link.file, &link.program] {
+                if local(path) {
+                    if let Some(pic) = self.icon(path) {
+                        return Some(pic);
+                    }
+                }
+            }
+        }
+        if let Some(app) = self.app(id).filter(|a| local(&a.target)) {
+            if let Some(pic) = self.icon(&app.target) {
+                return Some(pic);
+            }
+        }
+        self.wins.iter().find(|w| self.owner.get(&w.hwnd).is_some_and(|k| k == id) && local(&w.exe)).and_then(|w| self.icon(&w.exe))
+    }
     /// The app behind a notification. Some programs send theirs under a name of their own.
     pub fn sender(&self, n: &os::notify::Note) -> String {
         let (id, name) = (&n.aumid, &n.app);
@@ -547,6 +581,18 @@ impl State {
     pub fn app_name(&self, id: &str) -> String {
         if let Some(a) = self.app(id) {
             return a.name.clone();
+        }
+        // A pinned helper executable may be called e.g. lyncicon.exe. Its
+        // shortcut has the name selected by Windows or by the user.
+        if let Some(shortcut) = self
+            .shortcuts
+            .iter()
+            .find(|p| (p.id.eq_ignore_ascii_case(id) || p.program.eq_ignore_ascii_case(id)) && p.file.get(p.file.len().saturating_sub(4)..).is_some_and(|ext| ext.eq_ignore_ascii_case(".lnk")))
+        {
+            let name = os::util::file_stem(&shortcut.file);
+            if !name.is_empty() {
+                return name;
+            }
         }
         self.names.get(id).cloned().unwrap_or_else(|| os::util::file_stem(id))
     }
@@ -593,13 +639,13 @@ impl State {
             Pill::Code
         } else if self.timer.is_some() {
             Pill::Timer
-        } else if self.track.as_ref().is_some_and(|t| t.playing) {
+        } else if self.cfg.bar.show_media && self.track.as_ref().is_some_and(|t| t.playing) {
             Pill::Media
         } else if let Some(i) = self.next_event() {
             Pill::Next(i)
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
-        } else if self.track.is_some() {
+        } else if self.cfg.bar.show_media && self.track.is_some() {
             Pill::Media
         } else {
             Pill::Idle

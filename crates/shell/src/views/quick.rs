@@ -43,7 +43,7 @@ fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
 fn brightness_never_controls_a_different_screen() {
     let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
     let mut st = State::new(Default::default(), look);
-    let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+    let ctx = Ctx { strip: None, apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
     st.screens.push(smooth_platform::power::Screen { monitor: 2, level: 0.5 });
     assert!(brightness(&st, ctx).is_none());
     st.screens.push(smooth_platform::power::Screen { monitor: 1, level: 0.3 });
@@ -108,7 +108,12 @@ fn wide(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, on: bool, act
     let c = ui.c;
     ui.p.fill(r, 17.0, if on { c.accent.alpha(0.24) } else { c.card });
     let s = ui.spot(r, &format!("{title}: {sub}"), 17.0, act);
-    s.role = Role::Toggle(on);
+    if matches!(s.act, Act::Wifi(_) | Act::Bluetooth(_) | Act::Mute) {
+        s.role = Role::Toggle(on);
+    }
+    if !sub.is_empty() {
+        s.tip = Some(s.label.clone());
+    }
     let mut a = r.inset(11.0, 0.0);
     let i = a.cut_left(36.0).center(36.0, 36.0);
     ui.p.circle(i.cx(), i.cy(), 18.0, if on { c.accent } else { c.track });
@@ -170,7 +175,8 @@ fn main(ui: &mut Ui, mut a: Rect) {
         Some(d) => &d.name,
         None => tr("On"),
     };
-    wide(ui, row[1], g::BLUETOOTH, "Bluetooth", sub, bt, Act::Bluetooth(!bt), n.bluetooth.map(|_| Act::Open(What::Quick(Quick::Bluetooth))));
+    let toggle = n.bluetooth.map_or_else(|| Act::Url("ms-settings:bluetooth".into()), |on| Act::Bluetooth(!on));
+    wide(ui, row[1], g::BLUETOOTH, "Bluetooth", sub, bt, toggle, n.bluetooth.map(|_| Act::Open(What::Quick(Quick::Bluetooth))));
     a.cut_top(8.0);
     let row = a.cut_top(62.0).columns(2, 8.0);
     let out = st.sound.devices.iter().find(|d| d.id == st.sound.device);
@@ -181,7 +187,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
         tr("Sound"),
         out.map_or(tr("No output"), |d| &d.name),
         !st.sound.muted && out.is_some(),
-        Act::Mute,
+        if out.is_some() { Act::Mute } else { Act::Url("ms-settings:sound".into()) },
         Some(Act::Open(What::Quick(Quick::Sound))),
     );
     let plan = st.mode.map(mode_name).or(st.plans.iter().find(|p| p.active).map(|p| p.name.as_str())).unwrap_or("");
@@ -204,15 +210,18 @@ fn main(ui: &mut Ui, mut a: Rect) {
     toggle.tip = Some(label.into());
 
     // Use the tile area so the volume control and the tray stay under the pointer.
-    let mut tiles = a.cut_top(152.0);
+    let icons = tray(st);
+    let reserved = 36.0 + if icons.is_empty() { 0.0 } else { 36.0 + icons.len().div_ceil(TRAY_COLS) as f32 * 42.0 };
+    let mut tiles = a.cut_top((a.h - reserved).clamp(0.0, 152.0));
     if st.mixer {
         ui.text(label, tiles.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
         tiles.cut_bottom(12.0);
         ui.out.body = Some((tiles, session_height(st)));
+    } else if tiles.h < 140.0 {
+        ui.out.body = Some((tiles, 140.0));
     } else {
         shortcuts(ui, tiles);
     }
-    let icons = tray(st);
     if !icons.is_empty() {
         let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
         let label = tr("Pin icons");
@@ -246,7 +255,8 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let focus = st.timer.as_ref().is_some_and(|t| t.focus);
     let tiles: [(char, &str, Option<bool>, Act); 8] = [
-        (g::BELL, tr("Quiet"), Some(st.cfg.alerts.do_not_disturb), Act::Set(Rc::new(|c| c.alerts.do_not_disturb ^= true))),
+        // The portable build does not own Windows notifications.
+        (g::BELL, tr("Notifications"), None, Act::Url("ms-settings:notifications".into())),
         (g::FOCUS, tr("Focus"), Some(focus), if focus { Act::TimerStop } else { Act::Focus }),
         (g::BRUSH, if c.dark { tr("Dark") } else { tr("Light") }, Some(c.dark), {
             let dark = c.dark;
@@ -334,12 +344,12 @@ fn power(ui: &mut Ui, mut a: Rect) {
         a.cut_top(12.0);
     }
     ui.text(tr("Plan"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
-    for p in &st.plans {
-        let r = a.cut_top(42.0).inset(0.0, 2.0);
-        choice(ui, r, &p.name, p.active, Act::Plan(p.id));
+    let footer = a.cut_bottom(36.0);
+    a.cut_bottom(8.0);
+    if !st.plans.is_empty() {
+        ui.out.body = Some((a, st.plans.len() as f32 * 42.0));
     }
-    a.cut_top(8.0);
-    ui.button(a.cut_top(36.0), None, tr("Power settings"), Kind::Normal, Act::Url("ms-settings:powersleep".into()));
+    ui.button(footer, None, tr("Power settings"), Kind::Normal, Act::Url("ms-settings:powersleep".into()));
 }
 
 fn choice(ui: &mut Ui, r: Rect, label: &str, on: bool, act: Act) {
@@ -394,7 +404,8 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 }
                 if st.wifi_ask.as_deref() == Some(&w.ssid) {
                     let mut f = a.cut_top(46.0).inset(0.0, 4.0);
-                    ui.button(f.cut_right(90.0), None, tr("Connect"), Kind::Primary, Act::Submit(Field::WifiPassword));
+                    let width = (ui.p.measure(tr("Connect"), 13.0, 600) + 32.0).ceil().max(90.0);
+                    ui.button(f.cut_right(width), None, tr("Connect"), Kind::Primary, Act::Submit(Field::WifiPassword));
                     f.cut_right(8.0);
                     ui.field(f, Field::WifiPassword, tr("Password"), Some(g::KEY), 13.0);
                 }
@@ -424,7 +435,13 @@ pub fn body(ui: &mut Ui, q: Quick) {
             sessions(ui, a);
         }
         Quick::Main if st.mixer => sessions(ui, a),
-        _ => {}
+        Quick::Main => shortcuts(ui, a),
+        Quick::Power => {
+            for p in &st.plans {
+                let r = a.cut_top(42.0).inset(0.0, 2.0);
+                choice(ui, r, &p.name, p.active, Act::Plan(p.id));
+            }
+        }
     }
 }
 
@@ -449,7 +466,10 @@ fn sessions(ui: &mut Ui, mut a: Rect) {
         ui.spot(i, &format!("{} {name}", if s.muted { tr("Unmute") } else { tr("Mute") }), 9.0, Act::MuteApp(s.exe.clone(), !s.muted)).role = Role::Toggle(s.muted);
         r.cut_left(12.0);
         let mut top = r.cut_top(24.0);
-        ui.right(&if s.muted { tr("Muted").to_string() } else { percent(s.volume) }, top.cut_right(64.0), 11.5, 400, c.dim);
+        let label = if s.muted { tr("Muted").to_string() } else { percent(s.volume) };
+        let width = (ui.p.measure(&label, 11.5, 400) + 6.0).ceil().max(48.0);
+        ui.right(&label, top.cut_right(width), 11.5, 400, c.dim);
+        top.cut_right(6.0);
         ui.text(&name, top, 12.5, 600, c.text);
         let line = r.cut_top(18.0);
         let v = if s.muted { 0.0 } else { s.volume };
@@ -472,7 +492,7 @@ mod tests {
     fn mixer_keeps_volume_and_tray_in_place() {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
         let mut st = State::new(Default::default(), look);
-        let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+        let ctx = Ctx { strip: None, apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
         let closed = size(&st, ctx, Quick::Main);
         st.mixer = true;
         assert_eq!(size(&st, ctx, Quick::Main), closed);

@@ -65,15 +65,11 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             v
         }
         Menu::StartApp(id) => {
-            let [run, pins, gone] = search::with_app(st, id);
+            let [run, pins] = search::with_app(st, id);
             let mut v = vec![i(g::WINDOW, tr("Open"), Act::Launch(id.clone()))];
             v.extend(run.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
             v.push(None);
             v.extend(pins.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
-            if !gone.is_empty() {
-                v.push(None);
-                v.extend(gone.into_iter().map(|(glyph, label, act)| bad(glyph, label, act)));
-            }
             v
         }
         Menu::Uninstall(id) => {
@@ -94,7 +90,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 i(g::APPS, tr("What is on the bar"), Act::Open(What::Settings(Page::Bar))),
                 None,
                 i(g::SPEED, tr("Task Manager"), Act::Url("taskmgr.exe".into())),
-                i(g::RESTART, tr("Restart Explorer"), Act::RestartExplorer),
+                i(g::APPS, crate::replacement::title(), Act::Win10Swap),
                 None,
                 i(g::CLOSE, tr("Quit"), Act::Quit),
             ]);

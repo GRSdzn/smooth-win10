@@ -1,3 +1,5 @@
 /target/
 *.pdb
 /out/
+/.data/
+/SmoothWin10.exe

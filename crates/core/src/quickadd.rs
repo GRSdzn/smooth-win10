@@ -10,13 +10,13 @@ pub struct Entry {
 }
 
 const DAYS: [&[&str]; 7] = [
-    &["monday", "mon", "poniedziałek", "poniedzialek", "pon"],
-    &["tuesday", "tue", "wtorek", "wt"],
-    &["wednesday", "wed", "środa", "środę", "sroda", "srode", "śr"],
-    &["thursday", "thu", "czwartek", "czw"],
-    &["friday", "fri", "piątek", "piatek", "pt"],
-    &["saturday", "sat", "sobota", "sobotę", "sobote", "sob"],
-    &["sunday", "sun", "niedziela", "niedzielę", "niedziele", "nd"],
+    &["понедельник", "пн", "monday", "mon", "poniedziałek", "poniedzialek", "pon"],
+    &["вторник", "вт", "tuesday", "tue", "wtorek", "wt"],
+    &["среда", "среду", "ср", "wednesday", "wed", "środa", "środę", "sroda", "srode", "śr"],
+    &["четверг", "чт", "thursday", "thu", "czwartek", "czw"],
+    &["пятница", "пятницу", "пт", "friday", "fri", "piątek", "piatek", "pt"],
+    &["суббота", "субботу", "сб", "saturday", "sat", "sobota", "sobotę", "sobote", "sob"],
+    &["воскресенье", "вс", "sunday", "sun", "niedziela", "niedzielę", "niedziele", "nd"],
 ];
 
 fn time(tok: &str) -> Option<i64> {
@@ -70,9 +70,9 @@ pub fn parse(text: &str, today: Date) -> Option<Entry> {
         }
         if day == today {
             let hit = match low.as_str() {
-                "today" | "dzisiaj" | "dziś" | "dzis" => Some(today),
-                "tomorrow" | "jutro" => Some(today.add(1)),
-                "pojutrze" => Some(today.add(2)),
+                "сегодня" | "today" | "dzisiaj" | "dziś" | "dzis" => Some(today),
+                "завтра" | "tomorrow" | "jutro" => Some(today.add(1)),
+                "послезавтра" | "pojutrze" => Some(today.add(2)),
                 _ => DAYS.iter().position(|n| n.contains(&low.as_str())).map(|wd| {
                     let ahead = (wd as i64 - today.weekday() as i64).rem_euclid(7);
                     today.add(if ahead == 0 { 7 } else { ahead })
@@ -91,7 +91,7 @@ pub fn parse(text: &str, today: Date) -> Option<Entry> {
 }
 
 fn drop_joiner(words: &mut Vec<&str>) {
-    if words.last().is_some_and(|w| ["at", "on", "o", "w", "we", "na", "@"].contains(&w.to_lowercase().as_str())) {
+    if words.last().is_some_and(|w| ["at", "on", "o", "w", "we", "na", "в", "во", "на", "@"].contains(&w.to_lowercase().as_str())) {
         words.pop();
     }
 }
@@ -113,9 +113,9 @@ pub fn duration(text: &str) -> Option<i64> {
             return Some(());
         }
         let k = match unit.as_str() {
-            "h" | "hr" | "hour" | "hours" | "godz" | "g" => 3600,
-            "m" | "min" | "mins" | "minutes" | "minut" => 60,
-            "s" | "sec" | "secs" | "sek" => 1,
+            "ч" | "час" | "часа" | "часов" | "h" | "hr" | "hour" | "hours" | "godz" | "g" => 3600,
+            "м" | "мин" | "минута" | "минуты" | "минут" | "m" | "min" | "mins" | "minutes" | "minut" => 60,
+            "с" | "сек" | "секунда" | "секунды" | "секунд" | "s" | "sec" | "secs" | "sek" => 1,
             _ => return None,
         };
         let secs = (num.replace(',', ".").parse::<f64>().ok()? * k as f64).round();
@@ -160,6 +160,18 @@ mod tests {
         assert_eq!(p("Buy 2 tickets"), Some(("Buy 2 tickets".into(), t, None)));
         assert_eq!(p("15:00"), None);
         assert_eq!(p("  "), None);
+    }
+    #[test]
+    fn russian_timer_and_calendar() {
+        let day = Date::new(2026, 12, 24);
+        assert_eq!(parse("Встреча завтра в 15:30", day), Some(Entry { title: "Встреча".into(), day: day.add(1), minutes: Some(930) }));
+        assert_eq!(parse("Заказ во вторник", day).unwrap().day, day.add(5));
+        assert_eq!(parse("Обед в пятницу в 13:15", day).unwrap().day, day.add(1));
+        assert_eq!(parse("Банк послезавтра", day).unwrap().day, day.add(2));
+        assert_eq!(duration("1 ч 30 мин"), Some(5400));
+        assert_eq!(duration("2,5 минуты"), Some(150));
+        assert_eq!(duration("90 секунд"), Some(90));
+        assert_eq!(duration("25 часов"), None);
     }
     #[test]
     fn durations() {

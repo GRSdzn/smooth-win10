@@ -52,7 +52,6 @@ pub mod g {
     pub const TIMER: char = '\u{E916}';
     pub const CLOCK: char = '\u{E823}';
     pub const CPU: char = '\u{E950}';
-    pub const MEMORY: char = '\u{EEA0}';
     pub const DISK: char = '\u{EDA2}';
     pub const NETWORK: char = '\u{E968}';
     pub const HEADPHONES: char = '\u{E7F6}';
@@ -71,7 +70,7 @@ pub mod g {
     pub const SPEED: char = '\u{EC4A}';
     pub const CODE: char = '\u{E943}';
     pub const HOME: char = '\u{E80F}';
-    pub const HIDE: char = '\u{ED1A}';
+    pub const HIDE: char = '\u{E738}';
     pub const WINDOW: char = '\u{E8A7}';
     pub const FOCUS: char = '\u{F272}';
     pub const TODO: char = '\u{E9D5}';
@@ -135,8 +134,9 @@ pub struct Sprite {
 #[derive(Clone)]
 pub enum Drawn {
     Icon(Rc<Bitmap>, f32),
-    /// Name to take a letter from while there is no icon.
-    Letter(String),
+    /// A window outline for apps with no usable Windows icon.
+    Window,
+    Browser,
     Dot(Color),
     /// The mark of Start.
     Mark,
@@ -145,7 +145,7 @@ impl PartialEq for Drawn {
     fn eq(&self, o: &Self) -> bool {
         match (self, o) {
             (Drawn::Icon(a, x), Drawn::Icon(b, y)) => Rc::ptr_eq(a, b) && x == y,
-            (Drawn::Letter(a), Drawn::Letter(b)) => a == b,
+            (Drawn::Window, Drawn::Window) | (Drawn::Browser, Drawn::Browser) => true,
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
             (Drawn::Mark, Drawn::Mark) => true,
             _ => false,
@@ -182,6 +182,8 @@ pub struct Ui<'a, 'p> {
 /// What depends on the screen the view is on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ctx {
+    /// Height in logical units already reserved by Explorer during bottom replacement.
+    pub strip: Option<f32>,
     /// How many app buttons fit in the bar.
     pub apps: usize,
     pub monitor: isize,
@@ -196,6 +198,50 @@ pub enum Kind {
     Quiet,
 }
 
+/// Keep equal cells when possible. Longer translations may borrow spare
+/// width from shorter neighbours without moving the label outside its button.
+fn segment_cells(r: Rect, widths: impl ExactSizeIterator<Item = f32>) -> Vec<Rect> {
+    let count = widths.len();
+    if count == 0 {
+        return vec![];
+    }
+    let avail = (r.w - (count - 1) as f32 * 3.0).max(0.0);
+    let mut cells: Vec<_> = widths.map(|w| rect(0.0, r.y, (w + 12.0).max(24.0), r.h)).collect();
+    let equal = avail / count as f32;
+    let fits = cells.iter().all(|c| c.w <= equal);
+    let total: f32 = cells.iter().map(|c| c.w).sum();
+    let mut x = r.x;
+    for cell in &mut cells {
+        cell.x = x;
+        cell.w = if fits {
+            equal
+        } else if total > avail {
+            cell.w * avail / total
+        } else {
+            cell.w + (avail - total) / count as f32
+        };
+        x += cell.w + 3.0;
+    }
+    cells
+}
+
+#[test]
+fn segment_spacing_matches_labels_for_all_aspect_ratios() {
+    for w in [190.0, 360.0, 610.0] {
+        let r = rect(23.0, 2.0, w, 26.0);
+        let cells = segment_cells(r, [54.0, 136.0, 61.0].into_iter());
+        assert_eq!(cells[0].x, r.x);
+        assert!((cells[2].right() - r.right()).abs() < 0.01);
+        assert!(cells.windows(2).all(|p| (p[0].right() + 3.0 - p[1].x).abs() < 0.01));
+        if w == 360.0 {
+            assert!(cells[1].w >= 148.0);
+        }
+        if w == 610.0 {
+            assert_eq!(cells[0].w, cells[1].w);
+        }
+    }
+}
+
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
         Ui { p, st, c: st.pal, out: Out::default(), ctx }
@@ -208,6 +254,10 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     pub fn center(&self, s: &str, r: Rect, size: f32, weight: u16, color: Color) {
         self.p.text(s, r, Self::style(size, weight, color, Align::Center));
+    }
+    /// Give every tile the same first baseline, even if a neighbour needs two lines.
+    pub fn app_label(&self, name: &str, r: Rect, size: f32) {
+        self.p.text(name, r, TextStyle { size, weight: 400, align: Align::Center, color: self.c.text, wrap: true });
     }
     pub fn right(&self, s: &str, r: Rect, size: f32, weight: u16, color: Color) {
         self.p.text(s, r, Self::style(size, weight, color, Align::Right));
@@ -292,13 +342,17 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     pub fn segments(&mut self, r: Rect, items: &[(String, bool, Act)]) {
         self.p.fill(r, 12.0, self.c.well);
-        let cells = r.inset(3.0, 3.0).columns(items.len(), 3.0);
+        let cells = segment_cells(r.inset(3.0, 3.0), items.iter().map(|item| self.p.measure(&item.0, 12.5, 600)));
         for ((label, on, act), cell) in items.iter().zip(cells) {
             if *on {
                 self.p.fill(cell, 9.5, self.c.raised);
             }
             self.center(label, cell.inset(4.0, 0.0), 12.5, if *on { 600 } else { 400 }, if *on { self.c.text } else { self.c.dim });
+            let truncated = self.p.measure(label, 12.5, if *on { 600 } else { 400 }) > cell.w - 8.0;
             let s = self.spot(cell, label, 9.5, act.clone());
+            if truncated {
+                s.tip = Some(label.clone());
+            }
             s.role = Role::Radio(*on);
         }
     }
@@ -353,7 +407,12 @@ impl<'a, 'p> Ui<'a, 'p> {
         }
         match i {
             IconRef::Glyph(gl) => self.p.icon(*gl, r, r.h * 0.56, self.c.text),
-            IconRef::App(k) | IconRef::File(k) => match self.st.icon(k) {
+            IconRef::App(k) => match self.st.app_icon(k) {
+                Some(b) => self.p.image_fit(&b, r, 1.0),
+                None if k.eq_ignore_ascii_case(smooth_platform::apps::LEGACY_EDGE) => draw_sprite(self.p, &self.c, &Drawn::Browser, r),
+                None => draw_sprite(self.p, &self.c, &Drawn::Window, r),
+            },
+            IconRef::File(k) => match self.st.icon(k) {
                 Some(b) => self.p.image_fit(&b, r, 1.0),
                 None => letter(self.p, &self.c, &self.st.app_name(k), r),
             },
@@ -390,7 +449,13 @@ pub fn letter(p: &Painter, c: &Palette, name: &str, r: Rect) {
 pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
     match d {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
-        Drawn::Letter(n) => letter(p, c, n, r),
+        Drawn::Browser => p.icon(g::GLOBE, r, r.h * 0.85, c.accent),
+        Drawn::Window => {
+            let frame = r.center(r.w * 0.88, r.h * 0.75);
+            p.fill(frame, 3.0, c.accent.mix(c.text, 0.20));
+            p.fill(rect(frame.x + 1.5, frame.y + r.h * 0.21, frame.w - 3.0, frame.h - r.h * 0.21 - 1.5), 1.8, c.card.mix(c.text, 0.75));
+            p.circle(frame.x + 3.0, frame.y + r.h * 0.105, 0.8, c.text);
+        }
         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
         // Four drops around a point.
         Drawn::Mark => {
@@ -413,5 +478,15 @@ pub fn bytes(n: u64) -> String {
         _ => (n / 1024.0, "KB"),
     };
     let s = if v >= 100.0 || u == "KB" { format!("{v:.0}") } else { format!("{v:.1}") };
-    format!("{} {u}", if smooth_core::i18n::polish() { s.replace('.', ",") } else { s })
+    let u = if smooth_core::i18n::russian() {
+        match u {
+            "TB" => "ТБ",
+            "GB" => "ГБ",
+            "MB" => "МБ",
+            _ => "КБ",
+        }
+    } else {
+        u
+    };
+    format!("{} {u}", if smooth_core::i18n::polish() || smooth_core::i18n::russian() { s.replace('.', ",") } else { s })
 }

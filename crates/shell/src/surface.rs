@@ -30,7 +30,7 @@ pub struct Cx<'a> {
 
 const TILE: f32 = 480.0;
 /// How much an icon grows right under the pointer.
-const GROWTH: f32 = 1.4;
+const GROWTH: f32 = 1.2;
 
 pub fn px(r: Rect, k: f32) -> Rect {
     let (x, y) = ((r.x * k).round(), (r.y * k).round());
@@ -116,7 +116,8 @@ impl Body {
                 let top = (y * k).round();
                 l.visual.SetOffset(Vector3 { X: 0.0, Y: top, Z: 0.0 })?;
                 if self.limit() > 0.0 {
-                    soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, self.total * k, 26.0 * k)?;
+                    let fade = if matches!(w, What::Start) { 6.0 } else { 26.0 };
+                    soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, self.total * k, fade * k)?;
                 }
                 kids.InsertAtBottom(&l.visual)?;
             }
@@ -208,6 +209,8 @@ impl Body {
 struct Live {
     sprite: Sprite,
     pic: Option<(ContainerVisual, Layer)>,
+    // Independent of the layout, magnification and click animations.
+    lift: Option<ContainerVisual>,
     dot: Option<Frame>,
 }
 
@@ -216,13 +219,14 @@ struct Live {
 pub enum Poke {
     Down,
     Up,
+    Select,
     /// So many units high.
     Hop(f32),
     Dip,
 }
 /// How far a hop goes when something opens, and when it only comes to the front.
-pub const LEAP: f32 = 15.0;
-pub const STEP: f32 = 6.0;
+pub const LEAP: f32 = 7.0;
+const STEP: f32 = 6.0;
 
 /// One content of the glass. Another panel is a new page fading in; another list under the
 /// same chrome keeps this page and cross-fades only the list.
@@ -239,6 +243,7 @@ pub struct Page {
     wave: Option<(Rect, Color, Wave)>,
     marquee: Option<(Rect, String, Marquee)>,
     sprites: HashMap<String, Live>,
+    raised: Option<String>,
     /// On their way out: from where to take them, and when.
     gone: Vec<(ContainerVisual, Visual, Instant)>,
     turned: bool,
@@ -268,6 +273,7 @@ impl Page {
             wave: None,
             marquee: None,
             sprites: HashMap::new(),
+            raised: None,
             gone: vec![],
             turned: false,
             held: None,
@@ -443,7 +449,7 @@ impl Page {
             let r = px(s.r, k);
             let was = old.remove(&s.key);
             let fresh = was.is_none();
-            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, dot: None });
+            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, lift: None, dot: None });
             let q = r.h / 2.0;
             match &s.draw {
                 Drawn::Dot(col) => {
@@ -462,7 +468,14 @@ impl Page {
                     let changed = live.sprite.draw != s.draw || live.sprite.r.w != s.r.w;
                     if live.pic.is_none() {
                         let (holder, l) = (cx.gfx.compositor.CreateContainerVisual()?, cx.gfx.layer()?);
-                        holder.Children()?.InsertAtTop(&l.visual)?;
+                        if s.magnify && cx.st.cfg.bar.hover_lift != 0 && !cx.motion.reduced {
+                            let lift = cx.gfx.compositor.CreateContainerVisual()?;
+                            lift.Children()?.InsertAtTop(&l.visual)?;
+                            holder.Children()?.InsertAtTop(&lift)?;
+                            live.lift = Some(lift);
+                        } else {
+                            holder.Children()?.InsertAtTop(&l.visual)?;
+                        }
                         kids.InsertAtTop(&holder)?;
                         live.pic = Some((holder, l));
                     }
@@ -494,7 +507,7 @@ impl Page {
                     }
                     if fresh && !first {
                         fade(holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
-                        scale(&l.visual, Some(0.35), 1.0, cx.motion.bounce(), Duration::ZERO)?;
+                        scale(&l.visual, Some(0.85), 1.0, cx.motion.bounce(), Duration::ZERO)?;
                     }
                 }
             }
@@ -502,10 +515,13 @@ impl Page {
             self.sprites.insert(s.key.clone(), live);
         }
         let out = cx.motion.popover();
-        for (_, l) in old {
+        for (key, l) in old {
+            if self.raised.as_ref() == Some(&key) {
+                self.raised = None;
+            }
             let v: Visual = match (&l.pic, &l.dot) {
                 (Some((holder, l)), _) => {
-                    zoom(&l.visual, None, 0.4, out)?;
+                    zoom(&l.visual, None, 0.88, out)?;
                     holder.cast()?
                 }
                 (_, Some(d)) => d.visual.cast()?,
@@ -538,26 +554,33 @@ impl Page {
         let Some((_, l)) = self.sprites.get(key).and_then(|l| l.pic.as_ref()) else { return Ok(()) };
         let up = if cx.st.cfg.bar.edge == Edge::Bottom { cx.scale } else { -cx.scale };
         let v: Visual = l.visual.cast()?;
+        use smooth_core::config::IconEffect;
+        let effect = cx.st.cfg.bar.icon_effect;
         match p {
-            _ if cx.motion.reduced => Ok(()),
-            Poke::Down => scale(&v, None, 0.8, cx.motion.feedback(), Duration::ZERO),
+            _ if cx.motion.reduced || effect == IconEffect::Off => Ok(()),
+            Poke::Select => match effect {
+                IconEffect::Off => Ok(()),
+                IconEffect::Jump if !cx.motion.hop().is_zero() => play::hop(&v, STEP * up, cx.motion.hop()),
+                _ => play::select_icon(&v, 3.5 * up, effect == IconEffect::Pulse, cx.motion.popover().mul_f32(1.55)),
+            },
+            Poke::Down => scale(&v, None, 0.92, cx.motion.feedback(), Duration::ZERO),
             Poke::Up => scale(&v, None, 1.0, cx.motion.bounce(), Duration::ZERO),
             Poke::Hop(_) if cx.motion.hop().is_zero() => scale(&v, None, 1.0, cx.motion.bounce(), Duration::ZERO),
             // A smaller hop takes less time.
             Poke::Hop(high) => play::hop(&v, high * up, cx.motion.hop().mul_f32((high / LEAP).sqrt().min(1.0))),
-            Poke::Dip => play::dip(&v, 7.0 * up, cx.motion.bounce()),
+            Poke::Dip => play::dip(&v, 3.0 * up, cx.motion.bounce()),
         }
     }
     /// The pictures come out one after another, starting at the pointer. `x` is where that is on the page.
     pub fn emerge(&self, cx: &Cx, x: f32, after: Duration) -> Result<()> {
-        let down = if cx.st.cfg.bar.edge == Edge::Bottom { 30.0 } else { -30.0 } * cx.scale;
+        let down = if cx.st.cfg.bar.edge == Edge::Bottom { 7.0 } else { -7.0 } * cx.scale;
         for l in self.sprites.values().filter(|l| l.sprite.magnify) {
             let Some((_, p)) = &l.pic else { continue };
             let far = (l.sprite.r.cx() - x).abs();
             let after = after + cx.motion.wave(far * 2.2);
             let on = cx.motion.emerge((1.0 - far / 400.0).max(0.0));
             go(&p.visual, h!("Offset.Y"), on.map(|_| down), 0.0, on, after)?;
-            scale(&p.visual, on.map(|_| 0.3), 1.0, on, after)?;
+            scale(&p.visual, on.map(|_| 0.91), 1.0, on, after)?;
         }
         Ok(())
     }
@@ -567,7 +590,7 @@ impl Page {
             return Ok(());
         }
         match self.sprites.values().find(|l| l.sprite.draw == Drawn::Mark).and_then(|l| l.pic.as_ref()) {
-            Some((_, l)) => go(&l.visual, h!("RotationAngleInDegrees"), None, if on { 90.0 } else { 0.0 }, cx.motion.panel(), Duration::ZERO),
+            Some((_, l)) => go(&l.visual, h!("RotationAngleInDegrees"), None, if on { 45.0 } else { 0.0 }, cx.motion.panel(), Duration::ZERO),
             None => Ok(()),
         }
     }
@@ -658,6 +681,16 @@ impl Page {
 
     pub fn hover(&mut self, cx: &Cx, p: Option<Place>) -> Result<()> {
         let k = cx.scale;
+        let key = p.and_then(|p| self.spot(p)?.pic.as_ref()).filter(|key| !cx.motion.reduced && self.held.as_ref() != Some(key) && self.sprites.get(*key).is_some_and(|s| s.lift.is_some()));
+        if key != self.raised.as_ref() {
+            let dy = cx.st.cfg.bar.hover_lift as f32 * k * if cx.st.cfg.bar.edge == Edge::Bottom { -1.0 } else { 1.0 };
+            for (id, y) in [(self.raised.as_ref(), 0.0), (key, dy.round())] {
+                if let Some(lift) = id.and_then(|id| self.sprites.get(id)?.lift.as_ref()) {
+                    go(lift, h!("Offset.Y"), None, y, cx.motion.follow(), Duration::ZERO)?;
+                }
+            }
+            self.raised = key.cloned();
+        }
         let glow = p.and_then(|p| self.spot(p).and_then(|s| Some((p, s.r, s.glow?))));
         let (time, spring) = (cx.motion.content_in().mul_f32(0.6), cx.motion.feedback());
         // Within a list the highlight slides, across the page it does not.
@@ -832,7 +865,7 @@ impl Surface {
                     fade(v, Some(0.0), 1.0, into, out.mul_f32(0.5))?;
                     // It opens up together with the glass.
                     v.SetCenterPoint(Vector3 { X: next.size.w * ax, Y: next.size.h * ay, Z: 0.0 })?;
-                    zoom(v, Some(0.95), 1.0, into * 3)?;
+                    zoom(v, Some(0.985), 1.0, into)?;
                 }
             }
             let was = std::mem::replace(&mut self.page, next);

@@ -1,32 +1,34 @@
-name: release
+name: Build Win10 alpha archives
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  package:
     runs-on: windows-latest
+    env:
+      CARGO_BUILD_JOBS: "2"
     defaults:
       run:
-        shell: bash
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.ref_name }}
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
-      - name: The tag, the program and the changelog agree
-        run: |
-          v="${TAG#v}"
-          grep -qx "version = \"$v\"" Cargo.toml
-          awk -v v="$v" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
-          grep -q '[^[:space:]]' notes.md
-      - run: rustup update stable --no-self-update && rustup default stable
-      - run: cargo test --workspace --locked
+        with:
+          persist-credentials: false
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked -- --test-threads=1
       - run: cargo build --release --locked -p smooth-shell
-      - name: It says what it should
-        run: test "$(target/release/smooth.exe --version | tr -d '\r')" = "Smooth ${TAG#v}"
-      # Running copies look for a file of this name, and compare it with the sum GitHub keeps.
-      - run: gh release create "$TAG" target/release/smooth.exe --verify-tag --title "Smooth ${TAG#v}" --notes-file notes.md
+      - name: Verify the portable archive
+        run: .\package-win10.ps1 -Executable target\release\smooth.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smooth-win10-alpha
+          path: |
+            out/release/SmoothWin10-*-x64.zip
+            out/release/SmoothWin10-*-source.zip
+            out/release/SHA256SUMS.txt
+          if-no-files-found: error

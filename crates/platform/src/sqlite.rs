@@ -74,6 +74,7 @@ mod tests {
         let db = Db::open(Path::new(":memory:")).unwrap();
         assert_eq!(db.rows(c"SELECT 'zażółć', ?1 + 1, NULL UNION ALL SELECT x'41', 2.5, ''", 41).unwrap(), [["zażółć", "42", ""], ["A", "2.5", ""]]);
         assert!(db.rows(c"SELECT x FROM nothing", 0).is_none());
-        assert!(Db::open(Path::new(r"C:\no\such.db")).is_none());
+        let missing = std::env::temp_dir().join(format!("smooth-missing-{}.db", std::process::id()));
+        assert!(Db::open(&missing).is_none());
     }
 }

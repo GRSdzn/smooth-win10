@@ -61,7 +61,8 @@ fn cpu_times() -> (u64, u64) {
 }
 
 impl Sampler {
-    pub fn sample(&mut self) -> Stats {
+    /// Only touch drive and network counters while a visible widget needs them.
+    pub fn sample(&mut self, disk: bool, network: bool) -> Stats {
         let (idle, total) = cpu_times();
         let (di, dt) = (idle.saturating_sub(self.cpu.0), total.saturating_sub(self.cpu.1));
         let first = self.cpu.1 == 0;
@@ -70,17 +71,24 @@ impl Sampler {
         unsafe {
             let _ = GlobalMemoryStatusEx(&mut m);
         }
-        let (rx, tx) = traffic();
-        let now = Instant::now();
         let (mut down, mut up) = (0.0, 0.0);
-        if let Some((r0, t0, at)) = self.net {
-            let s = (now - at).as_secs_f64().max(0.001);
-            (down, up) = (rx.saturating_sub(r0) as f64 / s, tx.saturating_sub(t0) as f64 / s);
+        if network {
+            let (rx, tx) = traffic();
+            let now = Instant::now();
+            if let Some((r0, t0, at)) = self.net.replace((rx, tx, now)) {
+                let s = (now - at).as_secs_f64().max(0.001);
+                (down, up) = (rx.saturating_sub(r0) as f64 / s, tx.saturating_sub(t0) as f64 / s);
+            }
+        } else {
+            self.net = None;
         }
-        self.net = Some((rx, tx, now));
-        let mut disks = disks();
-        self.activity(&mut disks);
-        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks, down, up }
+        let mut disks = if disk { disks() } else { Vec::new() };
+        if disk {
+            self.activity(&mut disks);
+        } else {
+            self.drives.clear();
+        }
+        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di.min(dt) as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks, down, up }
     }
 
     /// Partitions of one drive share its activity, as in Task Manager.

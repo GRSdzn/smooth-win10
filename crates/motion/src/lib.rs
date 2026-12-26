@@ -162,57 +162,58 @@ impl Motion {
     }
     /// The pill growing into a panel, an island opening.
     pub fn panel(&self) -> Option<Spring> {
-        self.spring(15.0, 0.78)
+        self.spring(25.0, 0.90)
     }
     /// Shrinking back never overshoots: a bounce on the way out reads as a glitch.
     pub fn retreat(&self) -> Option<Spring> {
-        self.spring(19.0, 1.0)
+        self.spring(30.0, 1.0)
     }
     /// Selection rings, dragged things finding their place, icon magnification.
     pub fn follow(&self) -> Option<Spring> {
-        self.spring(22.0, 0.82)
+        self.spring(33.0, 0.96)
     }
     pub fn content_in(&self) -> Duration {
-        self.time(150.0)
+        self.time(130.0)
     }
     pub fn content_out(&self) -> Duration {
         self.time(80.0)
     }
     pub fn popover(&self) -> Duration {
-        self.time(140.0)
+        self.time(158.0)
     }
     /// Coming over the edge of the screen. `near` is 1 at the pointer and falls to 0 far from it:
     /// what is close swings the most, so the bar looks fullest where the pointer is.
     pub fn emerge(&self, near: f32) -> Option<Spring> {
-        self.spring(23.0 + 4.0 * near, 0.78 - 0.24 * near)
+        let near = near.clamp(0.0, 1.0);
+        self.spring(27.0 + 3.0 * near, 0.95 - 0.08 * near)
     }
     /// Going back over it.
     pub fn sink(&self) -> Option<Spring> {
-        self.spring(24.0, 1.0)
+        self.spring(34.0, 1.0)
     }
     /// When the wave that starts at the pointer gets `far` away from it.
     pub fn wave(&self, far: f32) -> Duration {
-        self.time((far / 8.0).clamp(0.0, 120.0))
+        self.time((far / 22.0).clamp(0.0, 48.0))
     }
     /// Something small that was let go, or has just appeared.
     pub fn bounce(&self) -> Option<Spring> {
-        self.spring(25.0, 0.42)
+        self.spring(34.0, 0.82)
     }
     /// What hangs on the pointer swings back.
     pub fn swing(&self) -> Option<Spring> {
-        self.spring(13.0, 0.5)
+        self.spring(20.0, 0.82)
     }
     /// One hop of an icon, from the ground to the ground.
     pub fn hop(&self) -> Duration {
         if self.style == Style::Calm {
             Duration::ZERO
         } else {
-            self.time(520.0)
+            self.time(330.0)
         }
     }
     /// Light spreading from a click.
     pub fn bloom(&self) -> Duration {
-        self.time(420.0)
+        self.time(275.0)
     }
     /// A picture on its way across the screen; not at all for those who like it calm.
     pub fn flight(&self) -> Duration {
@@ -224,7 +225,7 @@ impl Motion {
     }
     /// Hover and press feedback drawn by the app itself.
     pub fn feedback(&self) -> Option<Spring> {
-        self.spring(32.0, 1.0)
+        self.spring(42.0, 1.0)
     }
 }
 
@@ -250,6 +251,20 @@ mod tests {
                 assert!((d - s.sample(3.0, -4.0, 8.0, t).1).abs() < 0.05, "zeta {z} t {t}");
             }
         }
+    }
+
+    #[test]
+    fn small_movements_stop_quickly_and_stay_near_the_target() {
+        let m = Motion::default();
+        for spring in [m.panel(), m.retreat(), m.emerge(1.0), m.sink(), m.bounce(), m.follow(), m.feedback()] {
+            let s = spring.unwrap();
+            assert!(s.overshoot() <= 0.012);
+            assert!(s.settle(0.001) < 0.32);
+            assert!((s.sample(0.0, 0.0, 1.0, 0.35).0 - 1.0).abs() < 0.002);
+        }
+        assert!(m.wave(8192.0) <= Duration::from_millis(49));
+        let off = Motion { reduced: true, ..m };
+        assert!(off.wave(300.0).is_zero() && off.bounce().is_none() && off.popover().is_zero() && off.hop().is_zero());
     }
 
     #[test]

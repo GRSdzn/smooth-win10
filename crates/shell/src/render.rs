@@ -35,14 +35,50 @@ pub fn run(args: &[String]) -> Result<()> {
         let _queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?;
         let has = |f: &str| args.iter().any(|a| a == f);
         let val = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('='));
-        smooth_core::i18n::set_polish(has("pl"));
+        if has("ru") {
+            smooth_core::i18n::set_russian();
+        } else {
+            smooth_core::i18n::set_polish(has("pl"));
+        }
         let gfx = Gfx::new()?;
+        if crate::win10::checking() {
+            crate::win::register()?;
+            let screens = os::util::monitors();
+            if screens.is_empty() {
+                return Err(windows::core::Error::from_thread());
+            }
+            for language in [smooth_core::config::Lang::Ru, smooth_core::config::Lang::En, smooth_core::config::Lang::Pl] {
+                crate::app::select_language(language, false);
+                for mut screen in screens.iter().cloned() {
+                    verify_overlay(&gfx, &screen)?;
+                    // Exercise full-height geometry without sending a single Explorer message.
+                    if screen.primary && crate::replacement::check() {
+                        let before = screen.h;
+                        crate::replacement::expand(&mut screen);
+                        if before >= screen.h || crate::replacement::strip(&screen, screen.scale, true).is_none() {
+                            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "No reserved area"));
+                        }
+                        verify_overlay(&gfx, &screen)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
+        st.cfg.search.columns = val("columns").and_then(|v| v.parse().ok()).unwrap_or(st.cfg.search.columns);
+        st.cfg.search.rows = val("rows").and_then(|v| v.parse().ok()).unwrap_or(st.cfg.search.rows);
+        if has("local-only") {
+            st.cfg.search.web = false;
+        }
+        if has("hide-name") {
+            st.cfg.search.show_name = false;
+        }
+        st.cfg.repair();
         let name = args.first().map_or("bar", |s| s.as_str());
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
-            let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && *a != "pl" && !a.contains('=')).collect();
+            let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && *a != "pl" && *a != "ru" && !a.contains('=')).collect();
             // Sharp enough to be seen from up close.
             crate::icons::SIZE.store(256, std::sync::atomic::Ordering::Relaxed);
             let picture = |f: &str| val(f).and_then(|p| os::image::load(p, 512).ok()).map(|p| Bitmap::new(p.w, p.h, p.bgra));
@@ -50,7 +86,9 @@ pub fn run(args: &[String]) -> Result<()> {
             icons.insert(format!("{}{}", crate::icons::FACE, val("face").unwrap_or("")), picture("face"));
             let staged = || {
                 let mut st = demo(!has("light"), None, val("accent").and_then(Color::parse));
-                st.notes[0].face = val("face").map(|f| smooth_core::toast::Face { path: f.into(), round: true });
+                if let Some(note) = st.notes.first_mut() {
+                    note.face = val("face").map(|f| smooth_core::toast::Face { path: f.into(), round: true });
+                }
                 if let Some(p) = val("cover").and_then(|p| os::image::load(p, 640).ok()) {
                     let tint = smooth_core::color::accent(&p.rgba());
                     st.cover = Some((Arc::new(p.clone()), Bitmap::new(p.w, p.h, p.bgra), tint));
@@ -65,24 +103,266 @@ pub fn run(args: &[String]) -> Result<()> {
         };
         let out = args.get(1).cloned().unwrap_or("out.png".into());
         // The first pass finds out which pictures are needed.
-        for _ in 0..2 {
-            let (w, h, px) = paint(&gfx, &st, &list, scale)?;
+        let height = val("height").and_then(|s| s.parse::<f32>().ok()).filter(|h| (440.0..=4320.0).contains(h)).unwrap_or(1080.0);
+        let width = val("width").and_then(|s| s.parse::<f32>().ok()).filter(|w| (320.0..=5120.0).contains(w)).unwrap_or(1920.0);
+        // A demo with the real primary monitor's geometry, never its contents.
+        let (scale, width, strip) = if name == "replacement" {
+            let mut monitor = os::util::monitors().into_iter().find(|m| m.primary).ok_or_else(windows::core::Error::from_thread)?;
+            crate::replacement::expand(&mut monitor);
+            let strip = crate::replacement::strip(&monitor, monitor.scale, true);
+            (monitor.scale, monitor.w as f32 / monitor.scale, strip)
+        } else {
+            (scale, width, None)
+        };
+        for pass in 0..3 {
+            let (w, h, px) = paint(&gfx, &st, &list, scale, width, height, strip)?;
             let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
+            if wanted.is_empty() || pass == 2 {
+                os::image::save_png(std::path::Path::new(&out), &Pixels { w, h, bgra: px })?;
+                break;
+            }
             for k in wanted {
                 let i = crate::icons::load(&k).map(|p| Bitmap::new(p.w, p.h, p.bgra));
                 st.icons.borrow_mut().insert(k, i);
             }
-            os::image::save_png(std::path::Path::new(&out), &Pixels { w, h, bgra: px })?;
         }
         Ok(())
     }
+}
+
+/// Drive the same Windows compositor and input geometry as a visible panel.
+/// Only the offscreen check calls this. No actions are dispatched to the OS.
+fn verify_overlay(gfx: &Rc<Gfx>, monitor: &os::util::Monitor) -> Result<()> {
+    use crate::overlay::{Overlay, Panel, Shown, Slot};
+    use crate::surface::Poke;
+    use smooth_motion::{Motion, Speed, Style};
+    let fail = |message: &str| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, message);
+    let mut st = demo(true, None, None);
+    st.cfg.bar = Default::default();
+    crate::win10::settings(&mut st.cfg);
+    st.code = None;
+    let song = st.track.take();
+    st.events.clear();
+    st.weather = None;
+    st.main = monitor.id;
+    st.monitor = monitor.id;
+    let mut o = Overlay::new(gfx, &st, monitor)?;
+    let plain = Shown::default();
+    for motion in [Motion::default(), Motion { style: Style::Calm, speed: Speed::Snappy, reduced: false }, Motion { reduced: true, ..Default::default() }] {
+        o.refresh(&st, motion, &plain, views::topic::ALL)?;
+        let slot = Slot::Bar(Island::Apps);
+        let apps = o.island(Island::Apps).ok_or_else(|| fail("Missing app dock"))?;
+        let status = o.island(Island::Status).ok_or_else(|| fail("Missing status area"))?;
+        if o.ctx.w >= 900.0 && (apps.cx() - o.ctx.w / 2.0).abs() > 0.6 || (status.right() + layout::bar_metrics(o.ctx).1 - o.ctx.w).abs() > 0.1 || (status.cy() - apps.cy()).abs() > 0.1 {
+            return Err(fail("Incorrect dock position"));
+        }
+        if let Some(strip) = o.ctx.strip {
+            if apps.y < o.ctx.h - strip - 0.1 || status.bottom() > o.ctx.h + 0.1 {
+                return Err(fail("Dock covers a maximised window"));
+            }
+            if o.hit(&st, apps.cx(), o.ctx.h - strip - 1.0).is_some() {
+                return Err(fail("A maximised window lost its bottom edge"));
+            }
+        }
+        // Check the whole row without invoking Explorer, launching apps or changing settings.
+        let mut language = false;
+        let mut actions = [false; 3];
+        let mut app_buttons = 0;
+        for section in [slot, Slot::Bar(Island::Status)] {
+            let surface = o.surface(section).ok_or_else(|| fail("Missing bar section"))?;
+            for place in surface.page.order() {
+                let (spot, r) = o.spot(section, place).ok_or_else(|| fail("Missing button"))?;
+                if spot.label.trim().is_empty() || (r.cy() - apps.cy()).abs() > 0.1 || o.hit(&st, r.cx(), r.cy()) != Some((section, Some(place))) {
+                    return Err(fail(&format!("Bad label or hit region: {} {r:?}", spot.label)));
+                }
+                if section == slot && spot.glow.is_some() {
+                    return Err(fail("Dock buttons must not draw a hover tile"));
+                }
+                for y in [apps.bottom() - 0.5, o.ctx.h - 0.5] {
+                    if o.hit(&st, r.cx(), y) != Some((section, Some(place))) {
+                        return Err(fail("Unresponsive lower edge of a bar button"));
+                    }
+                }
+                match &spot.act {
+                    Act::NextInputLanguage => language = true,
+                    Act::Win10Tray => actions[0] = true,
+                    Act::Toggle(What::Quick(Quick::Main)) => actions[1] = true,
+                    Act::Toggle(What::Home) => actions[2] = true,
+                    Act::App(id) => {
+                        let expected = apps.x + apps.h / 2.0 + (app_buttons as f32 + 1.0) * st.cfg.bar.slot_width();
+                        if (r.cx() - expected).abs() > 0.1 || spot.pic.as_ref() != Some(id) {
+                            return Err(fail("App and icon do not match"));
+                        }
+                        app_buttons += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if language != (o.ctx.w >= 870.0 && st.cfg.bar.show_language) {
+            return Err(fail("Incorrect input language button visibility"));
+        }
+        if !actions.iter().all(|v| *v) || app_buttons != o.ctx.apps.min(st.tasks_on(o.ctx.monitor).len()) {
+            return Err(fail("Missing app, tray, quick settings or clock button"));
+        }
+        let x = apps.x + apps.h / 2.0;
+        let (hit, Some(place)) = o.hit(&st, x, apps.cy()).ok_or_else(|| fail("Start is outside hit region"))? else { return Err(fail("Start has no click action")) };
+        if hit != slot || !o.spot(hit, place).is_some_and(|(s, _)| matches!(s.act, Act::Toggle(What::Start))) {
+            return Err(fail("Start is not under its icon"));
+        }
+        let start = o.spot(hit, place).unwrap().1;
+        let spots = &o.surface(slot).unwrap().page.out.spots;
+        for (i, pair) in spots.windows(2).enumerate() {
+            let mid = apps.x + (pair[0].r.cx() + pair[1].r.cx()) * 0.5;
+            for (dx, which) in [(-0.25, i), (0.25, i + 1)] {
+                for y in [apps.cy(), o.ctx.h - 0.5] {
+                    if o.hit(&st, mid + dx, y) != Some((slot, Some(crate::surface::Place::Chrome(which)))) {
+                        return Err(fail("Incorrect hit between dock buttons"));
+                    }
+                }
+            }
+        }
+        for effect in smooth_core::config::IconEffect::ALL {
+            st.cfg.bar.icon_effect = *effect;
+            o.with(&st, motion, slot, |cx, surface| -> Result<()> {
+                for place in surface.page.order() {
+                    if let Some(id) = surface.page.spot(place).and_then(|s| s.pic.clone()) {
+                        surface.page.hover(cx, Some(place))?;
+                        surface.page.poke(cx, &id, Poke::Down)?;
+                        surface.page.poke(cx, &id, Poke::Up)?;
+                        surface.page.poke(cx, &id, Poke::Select)?;
+                    }
+                }
+                surface.page.hover(cx, None)?;
+                Ok(())
+            })
+            .ok_or_else(|| fail("Missing app buttons"))??;
+        }
+        st.cfg.bar.icon_effect = Default::default();
+        o.with(&st, motion, slot, |cx, surface| -> Result<()> {
+            let page = &mut surface.page;
+            page.hover(cx, Some(place))?;
+            page.press(cx, place, Some((x - apps.x, apps.h / 2.0)))?;
+            page.poke(cx, "start:", Poke::Down)?;
+            page.poke(cx, "start:", Poke::Up)?;
+            page.press(cx, place, None)?;
+            page.hover(cx, None)?;
+            Ok(())
+        })
+        .ok_or_else(|| fail("App surface disappeared"))??;
+        let mut pages = vec![What::Start, What::Home];
+        pages.extend([Quick::Main, Quick::Wifi, Quick::Sound, Quick::Bluetooth, Quick::Power].map(What::Quick));
+        pages.extend([Island::Cpu, Island::Memory, Island::Disk, Island::Network, Island::Apps, Island::Wallpaper, Island::Github].map(What::Widget));
+        pages.extend(Page::ALL.into_iter().filter(|p| !matches!(p, Page::Ai | Page::Alerts)).map(What::Settings));
+        for what in pages {
+            let from = if what == What::Start { start } else { status };
+            let panel = Panel { what: what.clone(), from, monitor: monitor.id };
+            let shown = Shown { panel: Some(panel), ..Default::default() };
+            o.refresh(&st, motion, &shown, views::topic::VIEW)?;
+            let target = if crate::overlay::in_the_middle(&what) { Slot::Sheet } else { Slot::Pop };
+            let r = o.surface(target).ok_or_else(|| fail("Missing panel surface"))?.rect;
+            if what == What::Start && (r.cx() - o.ctx.w / 2.0).abs() > 0.1 {
+                return Err(fail("Start menu is off centre"));
+            }
+            if ![r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()) || r.x < 0.0 || r.y < 0.0 || r.right() > o.ctx.w + 0.1 || r.bottom() > o.ctx.h + 0.1 {
+                return Err(fail(&format!("Panel outside display: {what:?} {r:?}")));
+            }
+            o.with(&st, motion, target, |cx, surface| -> Result<()> {
+                if matches!(what, What::Settings(Page::Motion | Page::Dock | Page::Search | Page::Bar | Page::General)) {
+                    let mut sample = st.cfg.clone();
+                    let mut tried = false;
+                    for p in surface.page.order() {
+                        let spot = surface.page.spot(p).ok_or_else(|| fail("Invalid settings item"))?;
+                        if spot.label.trim().is_empty() {
+                            return Err(fail("Unnamed setting"));
+                        }
+                        match &spot.act {
+                            Act::PreviewIcon => tried = true,
+                            Act::Set(f) if what == What::Settings(Page::Search) && ["4", "2", tr("Web results"), tr("Show account name")].contains(&spot.label.as_str()) => {
+                                // Only the first "4" refers to columns. The final row choice is checked separately.
+                                if spot.label != "4" || sample.search.columns != 4 {
+                                    f(&mut sample);
+                                }
+                            }
+                            Act::Set(f) if [tr("Input language"), tr("Audio visualizer"), tr("Now playing on the bar"), tr("Float on the desktop")].contains(&spot.label.as_str()) => f(&mut sample),
+                            Act::Set(f) if spot.label == tr("Pulse") || spot.label == tr("Roomy") => f(&mut sample),
+                            _ => {}
+                        }
+                    }
+                    if what == What::Settings(Page::Search) && (sample.search.columns != 4 || sample.search.rows != 2 || sample.search.web || sample.search.show_name) {
+                        return Err(fail("Incorrect Start preferences"));
+                    }
+                    if what == What::Settings(Page::General) && sample.bar.float_on_desktop {
+                        return Err(fail("Floating desktop switch is not wired up"));
+                    }
+                    if what == What::Settings(Page::Bar) && (sample.bar.show_language || sample.bar.show_media) {
+                        return Err(fail("Incorrect status or media setting"));
+                    }
+                    if what == What::Settings(Page::Motion) && (!tried || !sample.bar.visualizer || sample.bar.icon_effect != smooth_core::config::IconEffect::Pulse)
+                        || what == What::Settings(Page::Dock) && sample.bar.slot != 48
+                    {
+                        return Err(fail("Dock settings are not wired up"));
+                    }
+                }
+                surface.page.scroll(cx, &what, 2000.0)?;
+                surface.page.scroll(cx, &what, -2000.0)?;
+                Ok(())
+            })
+            .ok_or_else(|| fail("Panel lost while scrolling"))??;
+            o.tick(Instant::now() + Duration::from_secs(2));
+        }
+        o.refresh(&st, motion, &plain, views::topic::VIEW)?;
+        o.tick(Instant::now() + Duration::from_secs(2));
+    }
+    // Desktop mode never changes the area used for the next window check.
+    if let Some(area) = o.floating_area() {
+        let fitted = o.ctx.strip;
+        for occupied in [false, true, false, true] {
+            if !o.fit_to_windows(occupied) || o.fit_to_windows(occupied) || o.floating_area() != Some(area) {
+                return Err(fail("Unstable floating bar"));
+            }
+            o.refresh(&st, Motion { reduced: true, ..Default::default() }, &plain, views::topic::ALL)?;
+            let r = o.island(Island::Apps).ok_or_else(|| fail("Missing app dock on desktop"))?;
+            let (h, gap) = layout::bar_metrics(o.ctx);
+            if o.ctx.strip != if occupied { fitted } else { None } || (r.h - h).abs() > 0.1 || (o.ctx.h - r.bottom() - gap).abs() > 0.1 || !occupied && (r.h != views::bar::H || gap != layout::MARGIN)
+            {
+                return Err(fail("Bad floating offset"));
+            }
+        }
+    }
+    // Drive the real media surface using the demo track. Never capture audio in this check.
+    st.track = song;
+    for (visible, spectrum, effects) in [(true, false, true), (true, true, true), (false, true, true), (true, true, false), (true, false, true)] {
+        st.cfg.bar.show_media = visible;
+        st.cfg.bar.visualizer = spectrum;
+        st.look.animations = effects;
+        o.refresh(&st, Motion::default(), &plain, views::topic::ALL)?;
+        o.tick(Instant::now() + Duration::from_secs(2));
+        if (st.pill() == crate::state::Pill::Media) != visible {
+            return Err(fail("Incorrect media visibility"));
+        }
+        let present = o.island(Island::Pill).is_some();
+        if o.has_wave() != (visible && spectrum && effects && present) {
+            return Err(fail("Audio visualizer appeared or disappeared unexpectedly"));
+        }
+    }
+    Ok(())
 }
 
 fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let page = |s: &str| Page::ALL.into_iter().find(|p| format!("{p:?}").to_lowercase() == s);
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
-        "bar" => return Some(vec![]),
+        "bar" | "replacement" => {
+            st.cfg.bar = Default::default();
+            st.code = None;
+            st.track = None;
+            st.events.clear();
+            st.weather = None;
+
+            st.tasks.retain(|t| t.id != "Notes" && t.id != "MSEdge");
+            return Some(vec![]);
+        }
         "home" => What::Home,
         "month" => {
             st.month = true;
@@ -93,11 +373,18 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.tab = Tab::Notes;
             What::Home
         }
-        "start" => What::Start,
+        "start" => {
+            if !smooth_core::i18n::russian() {
+                demo_shortcuts(st);
+            }
+            st.recent.clear();
+            What::Start
+        }
         "search" => {
-            st.drafts.insert(Field::Search, TextBox::new("no"));
+            let query = if smooth_core::i18n::russian() { "бло" } else { "no" };
+            st.drafts.insert(Field::Search, TextBox::new(query));
             st.field = Some(Field::Search);
-            st.results = crate::search::results(st, "no");
+            st.results = crate::search::results(st, query);
             What::Start
         }
         "code" => What::Code,
@@ -304,7 +591,7 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
             }
             _ => {}
         }
-        let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+        let mut ctx = Ctx { strip: None, apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
         let whole = list.is_empty();
         let parts: Vec<(What, Rect)> = if whole {
             layout::islands(&st, sh, &mut ctx, None).into_iter().map(|(i, r)| (What::Island(i), r)).collect()
@@ -386,10 +673,6 @@ fn agent(title: &str, phase: Phase) -> Agent {
 }
 
 fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
-    for i in (1..=14).rev() {
-        let g = i as f32 * 1.6;
-        p.fill(rect(r.x - g, r.y - g + 5.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(if st.pal.dark { 0.018 } else { 0.007 }));
-    }
     p.fill_gradient(r, radius, &[(0.0, st.pal.tint.0), (1.0, st.pal.tint.1)], false);
     p.stroke(r, radius, 1.0, st.pal.rim);
 }
@@ -440,17 +723,17 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
     });
     out
 }
-fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u32, Vec<u8>)> {
+fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, width: f32, height: f32, strip: Option<f32>) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
-    let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+    let mut ctx = Ctx { strip, apps: if list.first() == Some(&What::Widget(Island::Apps)) { 2 } else { 10 }, monitor: 1, w: width, h: height };
     let (w, h) = match list.first() {
-        None => (1920.0, 130.0),
+        None => (width, strip.map_or(78.0, |h| h + 40.0)),
         Some(x) => {
             let s = views::size(st, sh, ctx, x);
             (s.0 + 80.0, s.1 + 80.0)
         }
     };
-    let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
+    let (pw, ph) = ((w * scale).round() as u32, (h * scale).round() as u32);
     let px = gfx.offscreen(pw, ph, scale, |p| {
         match &st.wallpaper {
             Some(b) => p.image(b, p.area(), 0.0, 1.0),
@@ -458,6 +741,13 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
         }
         match list.first() {
             None => {
+                if let Some(strip) = strip {
+                    // Show exactly where a maximised window ends.
+                    let above = rect(0.0, 0.0, w, h - strip);
+                    p.fill(above, 0.0, if st.pal.dark { rgb(0x161920) } else { rgb(0xf4f5f7) });
+                    let label = if smooth_core::i18n::russian() { "Развёрнутое окно" } else { "Maximised window" };
+                    Ui::new(p, st, ctx).text(label, above.inset(14.0, 0.0), 12.0, 400, st.pal.dim);
+                }
                 let all = layout::islands(st, sh, &mut ctx, None);
                 for (i, r) in all {
                     let r = r.offset(0.0, h - ctx.h);
@@ -477,9 +767,34 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
 }
 
 /// A made-up day, so that every view has something to show.
+/// Use the same Windows 10 utilities in all Start previews.
+fn demo_shortcuts(st: &mut State) {
+    let windows = std::env::var("SystemRoot").unwrap_or_default();
+    st.apps[5].target = format!(r"{windows}\System32\charmap.exe");
+    st.apps[6].target = format!(r"{windows}\System32\SnippingTool.exe");
+    let labels = if smooth_core::i18n::polish() {
+        ["Eksplorator plików", "Notatnik", "Kalkulator", "Paint", "Wiersz polecenia", "Tablica znaków", "Narzędzie Wycinanie", "Ustawienia"]
+    } else if smooth_core::i18n::russian() {
+        ["Проводник", "Блокнот", "Калькулятор", "Paint", "Командная строка", "Таблица символов", "Ножницы", "Параметры"]
+    } else {
+        ["File Explorer", "Notepad", "Calculator", "Paint", "Command Prompt", "Character Map", "Snipping Tool", "Settings"]
+    };
+    for (app, label) in st.apps.iter_mut().zip(labels) {
+        app.name = label.into();
+    }
+}
+
 fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
     cfg.general.name = "Ada".into();
+    use smooth_core::config::Lang;
+    cfg.general.language = if smooth_core::i18n::russian() {
+        Lang::Ru
+    } else if smooth_core::i18n::polish() {
+        Lang::Pl
+    } else {
+        Lang::En
+    };
     cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk];
     cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
     cfg.feeds.github = "ada".into();
@@ -524,6 +839,11 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let notes = &mut st.apps[6];
     (notes.target, notes.remove) = (r"C:\Program Files\Notes\notes.exe".into(), Remove::Entry(Entry { name: "Notes".into(), ..Default::default() }));
     let ids: Vec<String> = st.apps.iter().map(|a| a.id.clone()).collect();
+    // The sample app IDs cover both Windows 10 desktop and modern packaged apps.
+    let windows = std::env::var("SystemRoot").unwrap_or_default();
+    for (app, target) in st.apps.iter_mut().zip(["explorer.exe", "System32\\notepad.exe", "System32\\calc.exe", "System32\\mspaint.exe", "System32\\cmd.exe"]) {
+        app.target = format!(r"{windows}\{target}");
+    }
     st.taskbar_pins = ids[..5].to_vec();
     st.tasks = ids
         .iter()
@@ -584,6 +904,13 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     };
     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
     let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
+    st.input_language = if smooth_core::i18n::russian() {
+        (0x419, "RU".into())
+    } else if smooth_core::i18n::polish() {
+        (0x415, "PL".into())
+    } else {
+        (0x409, "EN".into())
+    };
     st.net = os::net::Net {
         online: true,
         name: "Lighthouse".into(),
@@ -637,8 +964,13 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.stash.items[1].pinned = true;
     st.todos = [("Send the invoice", false), ("Water the plants", false), ("Book train tickets", true)].iter().map(|t| Todo { text: t.0.into(), done: t.1, day }).collect();
     let ev = |t: &str, place: &str, d: i64, m: i64, len: i64| Event { title: t.into(), place: place.into(), start: day.add(d).at(m), end: day.add(d).at(m + len), all_day: false };
-    st.events = vec![ev("Design review", "Small room", 0, 990, 45), ev("Dinner with Ola", "", 0, 1140, 90), ev("Dentist", "", 2, 600, 30), ev("Release day", "", 4, 540, 60)];
-    st.own = vec![OwnEvent { title: "Call the bank".into(), start: day.at(17 * 60 + 30) }];
+    st.events = vec![
+        ev(if smooth_core::i18n::russian() { "Обсуждение макета" } else { "Design review" }, if smooth_core::i18n::russian() { "Переговорная" } else { "Small room" }, 0, 990, 45),
+        ev(if smooth_core::i18n::russian() { "Ужин с друзьями" } else { "Dinner with Ola" }, "", 0, 1140, 90),
+        ev("Dentist", "", 2, 600, 30),
+        ev("Release day", "", 4, 540, 60),
+    ];
+    st.own = vec![OwnEvent { title: (if smooth_core::i18n::russian() { "Позвонить в банк" } else { "Call the bank" }).into(), start: day.at(17 * 60 + 30) }];
     st.weather = Some(Weather {
         temp: 17.0,
         feels: 15.4,
@@ -665,5 +997,20 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.recent = vec![("notepad.exe".into(), r"C:\Windows\notepad.exe".into()), ("win.ini".into(), r"C:\Windows\win.ini".into())];
     st.wallpapers = os::wallpaper::choices(12);
     st.towns = vec![];
+    if smooth_core::i18n::russian() {
+        crate::win10::settings(&mut st.cfg);
+        st.cfg.general.name.clear();
+        demo_shortcuts(&mut st);
+        st.cfg.bar = Default::default();
+        st.user = "Анна".into();
+        st.code = None;
+        st.notes.clear();
+        st.recent.clear();
+        st.stash = Default::default();
+        st.tab = Tab::Todo;
+        for (todo, title) in st.todos.iter_mut().zip(["Отправить счёт", "Полить цветы", "Купить билеты на поезд"]) {
+            todo.text = title.into();
+        }
+    }
     st
 }

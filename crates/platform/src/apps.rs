@@ -3,7 +3,7 @@ use crate::image::{self, Pixels};
 use crate::util::{reg_bytes, reg_keys, reg_text, reg_u32, take};
 use crate::Post;
 use smooth_core::removal::{self, Entries, Entry, Remove};
-use smooth_core::tasks::Shortcut;
+use smooth_core::tasks::{Shortcut, EXPLORER};
 use std::path::{Path, PathBuf};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -102,7 +102,18 @@ pub fn installed() -> Vec<App> {
             _ => Remove::No,
         };
     }
+    // AppsFolder may omit the shell itself on Windows 10. Keep folder
+    // windows, search and the taskbar pin under a single stable ID.
+    if !v.iter().any(|app| app.id.eq_ignore_ascii_case(EXPLORER)) {
+        if let Some(target) = explorer_path() {
+            v.push(App { id: EXPLORER.into(), name: smooth_core::i18n::tr("File Explorer").into(), target, ..Default::default() });
+        }
+    }
     v
+}
+fn explorer_path() -> Option<String> {
+    let path = PathBuf::from(std::env::var_os("SystemRoot")?).join("explorer.exe");
+    path.is_absolute().then(|| path.to_string_lossy().into_owned())
 }
 fn removable(full: String) -> Remove {
     // Windows says no to these, although they come from the Store.
@@ -219,8 +230,29 @@ fn item(id: &str) -> Result<IShellItem> {
     }
 }
 
+pub const LEGACY_EDGE: &str = "Microsoft.MicrosoftEdge_8wekyb3d8bbwe!MicrosoftEdge";
+
+// Some Windows 10 installs retain the legacy shell entry with a white
+// document icon. Use the registered browser's icon when it is available.
+fn edge_icon(px: i32) -> Option<Pixels> {
+    let key = r"Software\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe";
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().find_map(|root| {
+        let path = reg_text(root, key, "")?;
+        let path = path.trim_matches('"');
+        if path.get(1..3) != Some(":\\") || !path.to_ascii_lowercase().ends_with("\\msedge.exe") {
+            return None;
+        }
+        icon(path, px)
+    })
+}
+
 /// The icon of an app id or of any file. `px` is the wanted size in pixels.
 pub fn icon(id: &str, px: i32) -> Option<Pixels> {
+    if id.eq_ignore_ascii_case(LEGACY_EDGE) {
+        if let Some(icon) = edge_icon(px) {
+            return Some(icon);
+        }
+    }
     if let Some(app) = id.strip_prefix(STEAM) {
         return steam_icon(app, px);
     }
@@ -301,6 +333,10 @@ fn steam_icon(app: &str, px: i32) -> Option<Pixels> {
 }
 
 pub fn launch(id: &str, admin: bool) -> bool {
+    if !admin && id.eq_ignore_ascii_case(EXPLORER) {
+        // The Windows 10 AppsFolder verb can fail or silently do nothing.
+        return explorer_path().is_some_and(|exe| crate::util::run(&exe, "shell:MyComputerFolder", false));
+    }
     if id.starts_with("steam:") {
         return crate::util::open(id);
     }
@@ -334,6 +370,16 @@ pub fn taskbar_pins() -> Vec<Shortcut> {
     }
     out
 }
+fn explorer_link(path: &str, roaming: &str) -> Option<PathBuf> {
+    let path = Path::new(path);
+    let tail = Path::new(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+    if !path.parent()?.ends_with(tail) || !path.extension()?.eq_ignore_ascii_case("lnk") || !Path::new(roaming).is_absolute() || roaming.starts_with("\\\\") {
+        return None;
+    }
+    let real = Path::new(roaming).join(tail).join(path.file_name()?);
+    (path != real).then_some(real)
+}
+
 fn pin(list: &[u8]) -> Option<Shortcut> {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     // Check the chain of lengths before letting the shell walk it.
@@ -350,6 +396,18 @@ fn pin(list: &[u8]) -> Option<Shortcut> {
     }
     unsafe {
         let i: IShellItem2 = SHCreateItemFromIDList(list.as_ptr() as *const ITEMIDLIST).ok()?;
+        // Taskband contains relative PIDLs. In a portable environment the shell may
+        // expand their base to our private APPDATA instead of Explorer's pins.
+        let i = i
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .ok()
+            .map(take)
+            .and_then(|path| {
+                let folder = reg_text(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders", "AppData")?;
+                let actual = explorer_link(&path, &folder)?;
+                SHCreateItemFromParsingName(&HSTRING::from(actual.as_os_str()), None).ok()
+            })
+            .unwrap_or(i);
         let target = prop(&i, &PKEY_Link_TargetParsingPath);
         let mut id = prop(&i, &PKEY_AppUserModel_ID);
         if id.is_empty() {

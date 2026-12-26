@@ -3,7 +3,7 @@ use crate::app::{App, Tick};
 use crate::jobs;
 use crate::overlay::{grows_from, panel_owner, Slot};
 use crate::state::*;
-use crate::surface::{Poke, STEP};
+use crate::surface::Poke;
 use crate::views::topic;
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
@@ -11,7 +11,7 @@ use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
+use smooth_platform::{apps, audio, clipboard, media, net, notify, power, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 
 /// Where an action was started.
@@ -26,6 +26,10 @@ pub struct At {
 
 impl App {
     pub fn act(&mut self, a: Act, at: At) {
+        if self.run.trial && matches!(a, Act::Autostart(_) | Act::ClaudeSetup | Act::Update | Act::Uninstall(_)) {
+            self.say("Smooth Win10", tr("Unavailable in portable preview"));
+            return;
+        }
         // A menu is gone once something was chosen from it.
         if at.slot == Slot::Menu {
             self.close_menu();
@@ -376,7 +380,7 @@ impl App {
                 self.st.claude_ready = crate::install::claude_ready();
                 self.dirty |= topic::VIEW | topic::LIMITS;
             }
-            Act::LookForUpdate => self.look_for_update(),
+
             Act::Update => {
                 if let (Some(r), false) = (self.st.update.newer().cloned(), self.st.update.busy()) {
                     self.st.update.stage = Stage::Fetching(0.0);
@@ -388,19 +392,38 @@ impl App {
                 self.close(false);
                 crate::pick::colour(&self.link);
             }
+            Act::Win10Swap => self.swap_taskbar(),
+            Act::PreviewIcon => self.poke("start:", Poke::Select),
+            Act::NextInputLanguage => {
+                if self.run.hands_off || crate::win10::checking() {
+                    return;
+                }
+                if crate::keyboard::request_next() {
+                    self.after(Tick::InputLanguage, 100);
+                } else {
+                    self.say(tr("Input language"), tr("Cannot switch in this window. Check installed layouts or use Win+Space."));
+                }
+            }
+            Act::Win10Tray => {
+                if self.run.hands_off || crate::win10::checking() {
+                    return;
+                }
+                self.close(false);
+                let replacing = crate::replacement::active();
+                if replacing {
+                    self.swap_taskbar();
+                    if crate::replacement::active() {
+                        return;
+                    }
+                }
+                if !crate::win10::open_tray() {
+                    let msg = tr("The Windows tray overflow is unavailable.");
+                    self.say("Smooth Win10", msg);
+                } else if replacing {
+                    self.follow_tray();
+                }
+            }
             Act::Quit => self.quit(),
-            Act::RestartExplorer => util::thread("explorer", || {
-                let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
-                pids.dedup();
-                for p in pids {
-                    wins::end(p);
-                }
-                // Windows usually starts it again by itself.
-                std::thread::sleep(Duration::from_secs(3));
-                if taskbar::explorer_bars().is_empty() {
-                    util::run("explorer.exe", "", false);
-                }
-            }),
         }
     }
 
@@ -418,18 +441,23 @@ impl App {
         match front.filter(|_| !away) {
             Some(i) if w.len() == 1 => {
                 self.close(false);
-                self.poke(id, Poke::Dip);
-                wins::minimize(w[i]);
+                if self.st.cfg.bar.minimize {
+                    self.poke(id, Poke::Dip);
+                    wins::minimize(w[i]);
+                } else {
+                    self.poke(id, Poke::Select);
+                    wins::activate(w[i]);
+                }
             }
             Some(_) => {
                 self.close(false);
-                self.poke(id, Poke::Hop(STEP));
+                self.poke(id, Poke::Select);
                 // The one at the very back comes next, so clicking again goes through all of them.
                 wins::activate(*w.last().unwrap());
             }
             None => {
                 self.close(false);
-                self.poke(id, Poke::Hop(STEP));
+                self.poke(id, Poke::Select);
                 wins::activate(first);
             }
         }
@@ -442,15 +470,35 @@ impl App {
             return self.launch(id.to_string(), false);
         };
         self.close(false);
-        self.poke(id, Poke::Hop(STEP));
+        self.poke(id, Poke::Select);
         wins::activate(w);
     }
     fn launch(&mut self, id: String, admin: bool) {
         self.expect();
         self.close(false);
         self.starts(&id);
+        let link = self.link.clone();
+        let fallback = self
+            .st
+            .shortcuts
+            .iter()
+            .find(|p| {
+                !admin
+                    && !id.is_empty()
+                    && (p.program.eq_ignore_ascii_case(&id) || p.id.eq_ignore_ascii_case(&id))
+                    && !p.file.eq_ignore_ascii_case(&id)
+                    && p.file.get(1..3) == Some(":\\")
+                    && p.file.to_ascii_lowercase().ends_with(".lnk")
+            })
+            .map(|p| p.file.clone());
         util::thread("launch", move || {
-            apps::launch(&id, admin);
+            if apps::launch(&id, admin) {
+                return;
+            }
+            if fallback.is_some_and(|path| std::path::Path::new(&path).is_file() && apps::launch(&path, false)) {
+                return;
+            }
+            link.send(jobs::Msg::LaunchFailed(id));
         });
     }
     fn timer(&mut self, secs: i64, focus: bool) {

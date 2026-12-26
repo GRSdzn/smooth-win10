@@ -1,6 +1,6 @@
 [package]
 name = "smooth-shell"
-description = "A shell for Windows 11: a floating bar of glass islands and a pill that turns into whatever you need"
+description = "Smooth Win10, a portable floating panel for Windows 10 x64"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

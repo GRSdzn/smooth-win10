@@ -57,20 +57,32 @@ impl Shared {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let tabular = dwrite.CreateTypography()?;
             tabular.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
-            Ok(Self {
+            let shared = Self {
                 dwrite,
                 tabular,
                 widths: Default::default(),
                 formats: Default::default(),
-                family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
+                family: RefCell::new(("Segoe UI".into(), "Segoe UI".into())),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
-            })
+            };
+            shared.set_family("");
+            Ok(shared)
         }
     }
     /// Empty name: the system's own typeface.
     pub fn set_family(&self, name: &str) {
         let sys = name.is_empty() || !self.has_family(name);
-        *self.family.borrow_mut() = if sys { ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into()) } else { (name.into(), name.into()) };
+        let family = if !sys {
+            (name.into(), name.into())
+        } else if self.has_family("Segoe UI Variable Text") && self.has_family("Segoe UI Variable Display") {
+            ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())
+        } else {
+            ("Segoe UI".into(), "Segoe UI".into())
+        };
+        if *self.family.borrow() == family {
+            return;
+        }
+        *self.family.borrow_mut() = family;
         self.formats.borrow_mut().clear();
         self.widths.borrow_mut().clear();
     }
@@ -438,13 +450,6 @@ impl<'a> Painter<'a> {
         if let Some(s) = self.clips.pop() {
             self.seen = s;
             unsafe { self.dc.PopAxisAlignedClip() }
-        }
-    }
-    /// Black pixels of a rounded, blurred box: the shadow texture.
-    pub(crate) fn raw(&self, w: u32, h: u32, bgra: &[u8]) {
-        let b = Bitmap { w, h, bgra: bgra.to_vec(), gpu: RefCell::new(None) };
-        if let Some(img) = self.upload(&b) {
-            unsafe { self.dc.DrawBitmap(&img, Some(&r(rect(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale))), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
         }
     }
 }

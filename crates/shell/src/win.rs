@@ -23,6 +23,7 @@ pub enum Button {
 /// What happened, in the order it happened. The first number is the window, points are its pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ev {
+    SwapTaskbar,
     Move(isize, i32, i32),
     Leave(isize),
     Press(isize, Button, i32, i32),
@@ -197,7 +198,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 push(Ev::Ending);
                 return LRESULT(1);
             }
-            WM_ENDSESSION if w.0 != 0 => smooth_platform::taskbar::give_back(std::time::Duration::from_secs(2)),
+            WM_HOTKEY if w.0 as i32 == crate::replacement::SWAP => push(Ev::SwapTaskbar),
+            WM_HOTKEY if w.0 as i32 == crate::replacement::EXIT => push(Ev::Call(Call::Quit)),
+            WM_ENDSESSION if w.0 != 0 && crate::replacement::active() => {
+                crate::replacement::restore();
+            }
             WM_GETOBJECT => {
                 if let Some(r) = crate::uia::answer(h, w, l) {
                     return r;
@@ -232,7 +237,7 @@ pub fn register() -> Result<()> {
     }
 }
 
-/// Instances with different data are different programs.
+/// A portable copy may only control a host using its own data directory.
 fn home() -> HSTRING {
     smooth_platform::util::data_dir().as_os_str().into()
 }
@@ -246,7 +251,7 @@ pub fn host() -> Result<isize> {
         let _ = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
         // Another instance may run without our rights, or with more.
         let _ = ChangeWindowMessageFilterEx(h, call_message(), MSGFLT_ALLOW, None);
-        smooth_platform::clipboard::watch(id(h));
+        // Clipboard monitoring is disabled in this portable preview.
         Ok(id(h))
     }
 }
@@ -264,7 +269,9 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         for h in [show, input] {
             let on = BOOL(1);
             use windows::Win32::Graphics::Dwm::*;
-            let _ = DwmSetWindowAttribute(h, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
+            if smooth_platform::util::win11() {
+                let _ = DwmSetWindowAttribute(h, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
+            }
             // Neither shows up in Win+Tab, and "show desktop" leaves them alone.
             let _ = DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
         }
@@ -284,6 +291,9 @@ pub fn region(input: isize, boxes: &[(i32, i32, i32, i32, i32)]) {
     }
 }
 pub fn visible(h: isize, on: bool) {
+    if on && crate::win10::checking() {
+        return;
+    }
     unsafe {
         let _ = ShowWindow(hwnd(h), if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }

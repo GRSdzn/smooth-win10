@@ -40,6 +40,7 @@ pub enum Msg {
     /// It has been let go; `true` when somebody took it.
     Taken(bool),
     Icon(String, Option<Pixels>),
+    LaunchFailed(String),
     /// The id and the name of an app that is gone, or what went wrong.
     Uninstalled(String, String, Result<(), String>),
     Apps(Vec<os::apps::App>),
@@ -193,18 +194,24 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
     })
 }
 
-/// Measures the computer when asked: `Some(true)` also lists what takes the most memory, `Some(false)` processor.
-pub fn stats(link: &Link) -> Sender<Option<bool>> {
-    let (tx, rx) = channel::<Option<bool>>();
+pub struct StatsRequest {
+    /// List top processes by memory (true) or processor use (false).
+    pub top: Option<bool>,
+    pub disk: bool,
+    pub network: bool,
+}
+
+pub fn stats(link: &Link) -> Sender<StatsRequest> {
+    let (tx, rx) = channel::<StatsRequest>();
     let link = link.clone();
     thread("stats", move || {
         let mut s = os::stats::Sampler::default();
-        while let Ok(mut top) = rx.recv() {
+        while let Ok(mut request) = rx.recv() {
             while let Ok(t) = rx.try_recv() {
-                top = t;
+                request = t;
             }
-            let now = s.sample();
-            link.send(Msg::Stats(now, top.map(|m| s.top(6, m))));
+            let now = s.sample(request.disk, request.network);
+            link.send(Msg::Stats(now, request.top.map(|m| s.top(6, m))));
         }
     });
     tx
@@ -216,7 +223,11 @@ pub fn apps(link: &Link) {
     let turn = APPS.fetch_add(1, SeqCst) + 1;
     thread("apps", move || {
         // Quick to read, so the bar does not wait for the list of apps to have its pins.
-        link.send(Msg::Pins(os::apps::taskbar_pins()));
+        let pins = os::apps::taskbar_pins();
+        if APPS.load(SeqCst) != turn {
+            return;
+        }
+        link.send(Msg::Pins(pins));
         let mut v = os::apps::installed();
         for g in os::apps::steam() {
             // Steam puts shortcuts of its own into the Start menu.
@@ -306,7 +317,13 @@ pub fn weather(link: &Link, t: &Town) {
     thread("weather", move || link.send(Msg::Weather(os::web::get(&url).ok().and_then(|j| feeds::weather(&j)))));
 }
 pub fn towns(link: &Link, name: &str) {
-    let lang = if smooth_core::i18n::polish() { "pl" } else { "en" };
+    let lang = if smooth_core::i18n::russian() {
+        "ru"
+    } else if smooth_core::i18n::polish() {
+        "pl"
+    } else {
+        "en"
+    };
     let url = format!("https://geocoding-api.open-meteo.com/v1/search?count=6&language={lang}&name={}", smooth_core::search::encode(name));
     let link = link.clone();
     thread("towns", move || link.send(Msg::Towns(os::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default())));

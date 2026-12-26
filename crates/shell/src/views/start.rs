@@ -5,7 +5,34 @@ use smooth_core::i18n::tr;
 use smooth_core::{rect, Rect};
 
 const PAD: f32 = 18.0;
-const COLS: usize = 6;
+const WIDTH: f32 = 640.0;
+const CHROME: f32 = PAD * 2.0 + 48.0 + 12.0 + 10.0 + 40.0;
+// The next tile's clickable rectangle begins 3 units into the next row.
+const FADE: f32 = 3.0;
+
+fn columns(st: &State, width: f32) -> usize {
+    (width / 88.0).floor().max(1.0).min(st.cfg.search.columns as f32) as usize
+}
+
+/// Prefer a whole number of rows. The last label should sit above the scroll fade.
+fn grid_height(space: f32, pins: usize, recent: f32, apps: usize, limit: usize) -> f32 {
+    let base = CHROME + 30.0;
+    let pinned = pins.max(1);
+    let room = (space - base).max(0.0);
+    let all = pinned as f32 * TILE + recent + if apps > 0 { 34.0 + apps as f32 * TILE } else { 0.0 };
+    if all <= room && apps <= limit && pinned <= 3 {
+        return base + all;
+    }
+    let count = ((room - FADE) / TILE).floor().clamp(1.0, 3.0) as usize;
+    let top = base + pinned.min(count) as f32 * TILE;
+    if pinned > count || top + recent + FADE > space {
+        return (top + FADE).min(space);
+    }
+    let used = top + recent;
+    let rows = ((space - used - 34.0 - FADE) / TILE).floor().max(0.0) as usize;
+    let shown = apps.min(limit).min(rows);
+    (used + if shown > 0 { 34.0 + shown as f32 * TILE } else { 0.0 } + FADE).min(space)
+}
 const TILE: f32 = 92.0;
 pub const ROWS: usize = 7;
 const ROW: f32 = 50.0;
@@ -39,39 +66,45 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         let list = st.results.iter().take(ROWS).map(|h| CARD + h.more.len() as f32 * LINE).fold(list, f32::max);
         return (800.0f32.min(ctx.w - 24.0), PAD + 48.0 + 12.0 + list + 12.0 + 20.0 + PAD);
     }
-    let pins = pinned(st).len().div_ceil(COLS).clamp(1, 3) as f32;
-    let recent = if st.cfg.search.recent { st.recent.len().min(6).div_ceil(2) as f32 } else { 0.0 };
-    // Pins, recent files and the beginning of all apps, so that it is clear there is more below.
-    let apps = if listed(st).is_empty() { 0.0 } else { 34.0 + 2.4 * TILE };
-    let list = 30.0 + pins * TILE + if recent > 0.0 { 34.0 + recent * 48.0 } else { 0.0 } + apps;
-    (640.0, (PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD).min(ctx.h - 24.0))
+    let width = WIDTH.min((ctx.w - 24.0).max(1.0));
+    let cols = columns(st, width - PAD * 2.0);
+    let recents = if recent(st) > 0 { 34.0 + recent(st).div_ceil(2) as f32 * 48.0 } else { 0.0 };
+    let height = grid_height(crate::layout::panel_height(st, ctx), pinned(st).len().div_ceil(cols), recents, listed(st).len().div_ceil(cols), st.cfg.search.rows as usize);
+    (width, height)
 }
 
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
     let top = a.cut_top(48.0);
-    ui.field(top, Field::Search, tr("Search apps, files and the web"), Some(g::SEARCH), 15.0);
+    let hint = if st.cfg.search.web { tr("Search apps and the web") } else { tr("Search apps and settings") };
+    ui.field(top, Field::Search, hint, Some(g::SEARCH), 15.0);
     a.cut_top(12.0);
     if searching(st) {
         return results(ui, a);
     }
     let mut foot = a.cut_bottom(40.0);
     a.cut_bottom(10.0);
+    let cols = columns(st, a.w);
     let list = 30.0
-        + pinned(st).len().div_ceil(COLS).max(1) as f32 * TILE
+        + pinned(st).len().div_ceil(cols).max(1) as f32 * TILE
         + if recent(st) > 0 { 34.0 + recent(st).div_ceil(2) as f32 * 48.0 } else { 0.0 }
-        + if listed(st).is_empty() { 0.0 } else { 34.0 + listed(st).len().div_ceil(COLS) as f32 * TILE };
+        + if listed(st).is_empty() { 0.0 } else { 34.0 + listed(st).len().div_ceil(cols) as f32 * TILE };
     ui.out.body = Some((a, list));
 
-    let me = foot.cut_left(260.0);
-    let pic = rect(me.x, me.cy() - 15.0, 30.0, 30.0);
-    ui.p.fill(pic, 15.0, c.accent);
-    let name = if st.user.is_empty() { &st.cfg.general.name } else { &st.user };
-    let initial: String = name.chars().next().unwrap_or('S').to_uppercase().collect();
-    ui.center(&initial, pic, 13.5, 600, c.on_accent);
-    ui.text(name, rect(pic.right() + 10.0, me.y, me.w - 40.0, me.h), 13.0, 600, c.text);
-    ui.spot(me.inset(-4.0, 1.0), tr("Account settings"), 16.0, Act::Url("ms-settings:yourinfo".into()));
+    if st.cfg.search.show_name && foot.w >= 184.0 {
+        let me = foot.cut_left((foot.w - 126.0).min(260.0));
+        let pic = rect(me.x, me.cy() - 15.0, 30.0, 30.0);
+        ui.p.fill(pic, 15.0, c.accent);
+        let name = if st.cfg.general.name.trim().is_empty() { &st.user } else { &st.cfg.general.name };
+        let initial: String = name.chars().next().unwrap_or('S').to_uppercase().collect();
+        ui.center(&initial, pic, 13.5, 600, c.on_accent);
+        ui.text(name, rect(pic.right() + 10.0, me.y, me.w - 40.0, me.h), 13.0, 600, c.text);
+        ui.spot(me.inset(-4.0, 1.0), tr("Account settings"), 16.0, Act::Url("ms-settings:yourinfo".into()));
+    } else if foot.w >= 160.0 {
+        let account = foot.cut_left(36.0);
+        ui.icon_button(account.center(36.0, 36.0), g::PERSON, tr("Account settings"), Act::Url("ms-settings:yourinfo".into())).tip = Some(tr("Account settings").into());
+    }
     for (gl, l, act) in [
         // Behind a menu, so that no single click turns the computer off.
         (g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power))),
@@ -82,6 +115,19 @@ pub fn draw(ui: &mut Ui) {
         ui.icon_button(b.center(36.0, 36.0), gl, l, act).tip = Some(l.into());
     }
 }
+#[test]
+fn start_height_fits_whole_rows_before_the_scroll_fade() {
+    for h in [510.0, 570.0, 700.0, 920.0] {
+        for limit in 2..=4 {
+            let full = grid_height(h, 1, 0.0, 12, limit);
+            let visible = (full - CHROME - 30.0 - TILE - 34.0 - FADE) / TILE;
+            assert!(full <= h && visible.fract() == 0.0 && visible >= 1.0 && visible <= limit as f32);
+        }
+    }
+    assert_eq!(grid_height(840.0, 1, 0.0, 0, 3), CHROME + 30.0 + TILE);
+    assert_eq!(grid_height(840.0, 1, 0.0, 1, 3), CHROME + 64.0 + TILE * 2.0);
+}
+
 fn recent(st: &State) -> usize {
     if st.cfg.search.recent {
         st.recent.len().min(6)
@@ -93,22 +139,28 @@ fn recent(st: &State) -> usize {
 fn tile(ui: &mut Ui, r: Rect, id: &str) {
     let name = ui.st.app_name(id);
     let q = r.inset(4.0, 3.0);
-    ui.spot(q, &name, 16.0, Act::Launch(id.into())).alt = Act::Open(What::Menu(Menu::StartApp(id.into())));
-    let key = ui.st.cfg.bar.icons.get(id).map_or(id, |s| s.as_str());
-    ui.picture(&IconRef::App(key.into()), rect(q.cx() - 20.0, q.y + 12.0, 40.0, 40.0));
-    ui.center(&name, rect(q.x + 5.0, q.bottom() - 28.0, q.w - 10.0, 20.0), 12.0, 400, ui.c.text);
+    let label = rect(q.x + 3.0, q.y + 52.0, q.w - 6.0, 32.0);
+    let long = ui.p.measure(&name, 12.0, 400) > label.w;
+    let spot = ui.spot(q, &name, 16.0, Act::Launch(id.into()));
+    spot.alt = Act::Open(What::Menu(Menu::StartApp(id.into())));
+    if long {
+        spot.tip = Some(name.clone());
+    }
+    ui.picture(&IconRef::App(id.into()), rect(q.cx() - 20.0, q.y + 8.0, 40.0, 40.0));
+    ui.app_label(&name, label, 12.0);
 }
 
 pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
     ui.text(tr("Pinned"), a.cut_top(30.0).inset(6.0, 0.0), 13.0, 600, c.dim);
+    let cols = columns(st, a.w);
     let pins = pinned(st);
     if pins.is_empty() {
         ui.text(tr("Right-click an app to pin it here"), a.cut_top(TILE).inset(6.0, 0.0), 13.0, 400, c.faint);
     }
-    for row in pins.chunks(COLS) {
-        for (id, r) in row.iter().zip(a.cut_top(TILE).columns(COLS, 0.0)) {
+    for row in pins.chunks(cols) {
+        for (id, r) in row.iter().zip(a.cut_top(TILE).columns(cols, 0.0)) {
             tile(ui, r, id);
         }
     }
@@ -129,8 +181,8 @@ pub fn body(ui: &mut Ui) {
     if !listed(st).is_empty() {
         ui.text(tr("All apps"), a.cut_top(34.0).inset(6.0, 0.0), 13.0, 600, c.dim);
     }
-    for row in listed(st).chunks(COLS) {
-        for (app, r) in row.iter().zip(a.cut_top(TILE).columns(COLS, 0.0)) {
+    for row in listed(st).chunks(cols) {
+        for (app, r) in row.iter().zip(a.cut_top(TILE).columns(cols, 0.0)) {
             tile(ui, r, &app.id);
         }
     }

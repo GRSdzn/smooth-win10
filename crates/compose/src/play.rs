@@ -81,6 +81,28 @@ pub fn hop(v: &Visual, up: f32, time: Duration) -> Result<()> {
     move_through(h!("Scale.X"), &[(0.08, 1.08, &fall), (0.24, 0.95, &rise), (0.60, 0.98, &fall), (0.70, 1.10, &rise), (1.0, 1.0, &rise)])?;
     move_through(h!("Scale.Y"), &[(0.08, 0.88, &fall), (0.24, 1.07, &rise), (0.60, 1.02, &fall), (0.70, 0.88, &rise), (1.0, 1.0, &rise)])
 }
+/// A single, interruptible activation on the picture. The holder handles the
+/// pointer, so leaving an icon during a click cannot strand either transform.
+pub fn select_icon(v: &Visual, up: f32, pulse: bool, time: Duration) -> Result<()> {
+    if time.is_zero() {
+        return Ok(());
+    }
+    let c = v.Compositor()?;
+    let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.18, Y: 0.8 }, Vector2 { X: 0.3, Y: 1.0 })?;
+    let animate = |name: &HSTRING, low: f32, high: f32, rest: f32| -> Result<()> {
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrameWithEasingFunction(0.16, low, &ease)?;
+        a.InsertKeyFrameWithEasingFunction(0.48, high, &ease)?;
+        a.InsertKeyFrameWithEasingFunction(1.0, rest, &ease)?;
+        a.SetDuration(span(time))?;
+        v.StartAnimation(name, &a)
+    };
+    let peak = if pulse { 1.13 } else { 1.04 };
+    animate(h!("Offset.Y"), 0.0, if pulse { 0.0 } else { -up }, 0.0)?;
+    animate(h!("Scale.X"), 0.86, peak, 1.0)?;
+    animate(h!("Scale.Y"), 0.86, peak, 1.0)
+}
+
 /// Sink by about `down` pixels and come back up: what it stands for went away.
 pub fn dip(v: &Visual, down: f32, on: Option<Spring>) -> Result<()> {
     let Some(s) = on else { return Ok(()) };
@@ -102,17 +124,12 @@ fn light(c: &Compositor, col: Color) -> Result<CompositionRadialGradientBrush> {
     Ok(b)
 }
 
-/// Something in the air above everything else, with its shadow. `w` and `h` as they are on the screen.
+/// A picture carried above the other layers. `w` and `h` as they are on the screen.
 fn afloat(gfx: &Rc<Gfx>, w: f32, h: f32, k: f32, draw: impl Fn(&mut Painter)) -> Result<ContainerVisual> {
     let c = &gfx.compositor;
     let l = gfx.layer()?;
     l.paint(w / k, h / k, k, draw)?;
-    let shadow = c.CreateDropShadow()?;
-    shadow.SetMask(l.brush())?;
-    shadow.SetBlurRadius(26.0 * k)?;
-    shadow.SetOffset(Vector3 { X: 0.0, Y: 8.0 * k, Z: 0.0 })?;
-    shadow.SetOpacity(0.45)?;
-    l.visual.SetShadow(&shadow)?;
+
     let v = c.CreateContainerVisual()?;
     v.Children()?.InsertAtTop(&l.visual)?;
     Ok(v)
@@ -133,7 +150,7 @@ impl Held {
         // The place below it can still be made out.
         body.SetOpacity(0.92)?;
         if spring.is_some() {
-            scale(&body, Some(1.18), 1.0, spring, Duration::ZERO)?;
+            scale(&body, Some(1.05), 1.0, spring, Duration::ZERO)?;
         }
         let root = gfx.compositor.CreateContainerVisual()?;
         root.Children()?.InsertAtTop(&body)?;

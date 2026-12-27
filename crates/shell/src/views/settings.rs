@@ -203,8 +203,12 @@ fn rows(l: &mut List, p: Page) {
             let caption = if replacing { tr("Restore") } else { tr("Replace") };
             l.button(crate::replacement::title(), tr("Main display only, until you quit Smooth"), caption, Act::Win10Swap);
             l.note(tr("During replacement Ctrl+Alt+F9 toggles the taskbar and Ctrl+Alt+F10 quits Smooth."));
-            l.toggle(tr("Taskbar height"), tr("Fit the space reserved by Windows"), cfg.bar.fit_taskbar, |c| c.bar.fit_taskbar ^= true);
-            if cfg.bar.fit_taskbar {
+            if cfg.bar.hide == Hide::Never {
+                l.toggle(tr("Taskbar height"), tr("Fit the space reserved by Windows"), cfg.bar.fit_taskbar, |c| c.bar.fit_taskbar ^= true);
+            }
+            if cfg.bar.hide != Hide::Never {
+                l.note(tr("Windows may keep its taskbar space when Smooth hides."));
+            } else if cfg.bar.fit_taskbar {
                 l.toggle(tr("Float on the desktop"), tr("Use full height when no window reaches the bar"), cfg.bar.float_on_desktop, |c| c.bar.float_on_desktop ^= true);
             } else {
                 l.note(tr("The normal floating bar can cover the bottom of maximised windows."));
@@ -294,19 +298,19 @@ fn rows(l: &mut List, p: Page) {
                 );
             }
             l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
-            if !replacing {
-                l.pick(
-                    tr("Hide by itself"),
-                    tr("Touch the edge of the screen to bring it back"),
-                    picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When in the way") => Hide::Covered, tr("Always") => Hide::Always),
-                );
-            }
+            l.pick(
+                tr("Hide by itself"),
+                tr("Hold at the edge to reveal"),
+                picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When in the way") => Hide::Covered, tr("Always") => Hide::Always),
+            );
             l.section(tr("Clock and sound"));
             l.toggle(tr("Resume replacement after closing the tray"), tr("Only when Smooth opened the Windows tray"), cfg.bar.resume_after_tray, |c| c.bar.resume_after_tray ^= true);
             l.toggle(tr("Show the date next to the clock"), "", cfg.bar.show_date, |c| c.bar.show_date ^= true);
             l.toggle(tr("Input language"), tr("Click to switch. Hidden on narrow screens."), cfg.bar.show_language, |c| c.bar.show_language ^= true);
             l.toggle(tr("Now playing on the bar"), tr("Show the title, artist and cover"), cfg.bar.show_media, |c| c.bar.show_media ^= true);
             l.toggle(tr("Show volume as a percentage"), "", cfg.bar.show_volume, |c| c.bar.show_volume ^= true);
+            l.pick(tr("Volume step"), "", picks!(cfg.bar.volume_step, bar.volume_step; "1%" => 1, "2%" => 2, "5%" => 5));
+            l.note(tr("Wheel over the speaker. Shift for 1%. Middle-click to mute."));
             l.section(tr("Islands"));
             l.note(tr("Drag widgets to rearrange them on the left. Apps stay centred and the tray stays on the right."));
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed() && !matches!(*i, Island::Tray | Island::Ai | Island::ScreenTime)) {

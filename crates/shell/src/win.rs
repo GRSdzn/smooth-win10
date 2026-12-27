@@ -319,6 +319,9 @@ pub fn captured() -> bool {
     unsafe { !GetCapture().is_invalid() }
 }
 pub fn capture(h: Option<isize>) {
+    if crate::win10::checking() {
+        return;
+    }
     unsafe {
         match h {
             Some(h) => {

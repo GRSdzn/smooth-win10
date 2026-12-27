@@ -53,7 +53,9 @@ impl App {
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
-                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps))).then_some(at.from);
+                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some() && !matches!(w, What::Quick(Quick::Volume))
+                        || matches!(w, What::Widget(smooth_core::config::Island::Apps)))
+                    .then_some(at.from);
                     self.open(w, Some(at.monitor), from)
                 }
             }
@@ -286,25 +288,24 @@ impl App {
                 let _ = self.to.net.send(net::Cmd::Disconnect);
             }
             Act::Output(id) => {
-                self.st.sound.device.clone_from(&id);
+                // The worker confirms the actual default device, including a failed switch.
                 let _ = self.to.audio.send(audio::Cmd::Device(id));
-                self.dirty |= topic::SOUND;
             }
             Act::Mixer => {
                 self.st.mixer ^= true;
-                let _ = self.to.audio.send(audio::Cmd::Watch(self.st.mixer));
+                self.watch_mixer(self.st.mixer);
                 self.dirty |= topic::SOUND;
             }
-            Act::Mute => {
-                self.st.sound.muted ^= true;
-                let _ = self.to.audio.send(audio::Cmd::ToggleMute);
-                self.dirty |= topic::SOUND;
-            }
+            Act::Mute => self.mute(),
+            Act::VolumeStep(direction) => self.volume(direction * i32::from(self.st.cfg.bar.volume_step)),
             Act::MuteApp(exe, on) => {
+                if self.st.sound.device.is_empty() {
+                    return;
+                }
                 for s in self.st.sound.sessions.iter_mut().filter(|s| s.exe == exe) {
                     s.muted = on;
                 }
-                let _ = self.to.audio.send(audio::Cmd::SessionMute(exe, on));
+                let _ = self.to.audio.send(audio::Cmd::SessionMute(self.st.sound.device.clone(), exe, on));
                 self.dirty |= topic::SOUND;
             }
             Act::Mode(m) => {

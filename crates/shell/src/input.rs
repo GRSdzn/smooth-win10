@@ -18,6 +18,29 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
+/// Preserve partial wheel deltas only within one continuous gesture.
+#[derive(Default)]
+pub struct VolumeWheel {
+    last: Option<(Instant, isize, Slot, u8)>,
+    delta: i32,
+}
+impl VolumeWheel {
+    fn turn(&mut self, now: Instant, window: isize, slot: Slot, delta: i32, step: u8) -> i32 {
+        if self.last.is_none_or(|(t, h, s, p)| (window, slot, step) != (h, s, p) || now.duration_since(t) > Duration::from_millis(300)) || self.delta.signum() != delta.signum() {
+            self.delta = 0;
+        }
+        self.last = Some((now, window, slot, step));
+        self.delta += delta;
+        let ticks = self.delta / 120;
+        self.delta %= 120;
+        ticks * i32::from(step)
+    }
+}
+
+fn wheel_target(act: &Act) -> bool {
+    matches!(act, Act::Toggle(What::Quick(Quick::Volume)) | Act::Slide(Slide::Volume))
+}
+
 /// What the held mouse button is doing. Screens are given by their input window.
 pub enum Grab {
     None,
@@ -27,6 +50,8 @@ pub enum Grab {
         slot: Slot,
         place: Place,
         label: String,
+        /// Do not complete a press on a different audio device.
+        output: Option<String>,
         button: Button,
         x: f32,
         y: f32,
@@ -61,6 +86,7 @@ impl App {
         match e {
             Ev::Move(h, x, y) => self.moved(h, x, y),
             Ev::Leave(h) => {
+                self.turned = VolumeWheel::default();
                 // Automatic checks only pretend to have a pointer, so Windows says it is not here.
                 if matches!(self.grab, Grab::None) && !self.run.hands_off {
                     if let Some(n) = self.index(h) {
@@ -90,7 +116,7 @@ impl App {
         }
         let x = self.screens[n].point(self.last.0 - self.screens[n].m.x, 0).0;
         self.screens[n].touched(&self.st, self.motion, x);
-        self.after(Tick::Reveal, 30);
+        self.after(Tick::Reveal, crate::reveal::POLL_MS);
     }
     fn moved(&mut self, h: isize, x: i32, y: i32) {
         let Some(n) = self.index(h) else { return };
@@ -266,7 +292,7 @@ impl App {
     fn previews(&mut self, hit: Option<(isize, Slot, Option<Place>)>, spot: Option<(Act, Option<String>)>) {
         self.hide_tip();
         // Whoever has just called the bar is still looking for something, not pointing at it.
-        let calling = self.revealed.is_some() && self.screens.iter().any(|s| self.at_edge(s));
+        let calling = self.revealed.is_some() && self.screens.iter().any(|s| crate::reveal::at_edge(&s.m, s.scale, self.st.cfg.bar.edge, self.pointer()));
         let rest = if calling { 1000 } else { self.st.cfg.bar.preview_ms };
         let windows = match &spot {
             Some((Act::App(id), _)) if self.st.cfg.bar.previews && matches!(hit, Some((_, Slot::Bar(_), _))) => {
@@ -381,7 +407,9 @@ impl App {
             }
             _ => {
                 self.feel(n, slot, place, Some((x, y)));
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take }
+                let output = (matches!(spot.act, Act::Mute | Act::MuteApp(..) | Act::VolumeStep(_) | Act::Output(_)) || (button == Button::Middle && wheel_target(&spot.act)))
+                    .then(|| self.st.sound.device.clone());
+                Grab::Press { win: h, slot, place, label: spot.label.clone(), output, button, x, y, drag: spot.drag.clone(), take: spot.take }
             }
         };
     }
@@ -410,12 +438,12 @@ impl App {
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
-            Grab::Press { win, slot, place, label, button: b, .. } if win == h && b == button => {
+            Grab::Press { win, slot, place, label, output, button: b, .. } if win == h && b == button => {
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || spot.label != label {
+                if hit != Some((slot, Some(place))) || spot.label != label || output.is_some_and(|id| id != self.st.sound.device) {
                     return;
                 }
                 let at = At { monitor, slot, from, x, y };
@@ -447,6 +475,7 @@ impl App {
                         self.act(act, at);
                     }
                     Button::Middle => match spot.act {
+                        Act::Toggle(What::Quick(Quick::Volume)) => self.mute(),
                         Act::App(id) if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.middle_click_closes => self.act(Act::CloseApp(id), at),
                         Act::App(id) => self.act(Act::NewWindow(id), at),
                         Act::Window(w) => self.act(Act::CloseWindow(w), at),
@@ -505,18 +534,27 @@ impl App {
     pub fn slide_to(&mut self, s: &Slide, v: f32) {
         match s {
             Slide::Volume => {
-                if self.st.sound.muted && v > 0.0 {
-                    let _ = self.to.audio.send(audio::Cmd::ToggleMute);
+                if self.st.sound.device.is_empty() || !v.is_finite() {
+                    return;
                 }
-                (self.st.sound.volume, self.st.sound.muted) = (v, false);
-                let _ = self.to.audio.send(audio::Cmd::Volume(v));
+                let v = (v.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+                if self.st.sound.volume == v {
+                    return;
+                }
+                self.hide_tip();
+                self.st.sound.volume = v;
+                let _ = self.to.audio.send(audio::Cmd::Volume(self.st.sound.device.clone(), v));
                 self.dirty |= topic::SOUND;
             }
             Slide::App(exe) => {
+                if self.st.sound.device.is_empty() || !v.is_finite() {
+                    return;
+                }
+                let v = v.clamp(0.0, 1.0);
                 for x in self.st.sound.sessions.iter_mut().filter(|x| x.exe == *exe) {
                     x.volume = v;
                 }
-                let _ = self.to.audio.send(audio::Cmd::Session(exe.clone(), v));
+                let _ = self.to.audio.send(audio::Cmd::Session(self.st.sound.device.clone(), exe.clone(), v));
                 self.dirty |= topic::SOUND;
             }
             Slide::Brightness(m) => {
@@ -537,6 +575,9 @@ impl App {
         }
     }
     fn slide_end(&mut self, s: &Slide) {
+        if matches!(s, Slide::Volume | Slide::App(_)) {
+            let _ = self.to.audio.send(audio::Cmd::Confirm);
+        }
         // A song is moved once, when the finger lifts.
         if let (Slide::Seek, Some(t)) = (s, &self.st.track) {
             let _ = self.to.media.send(smooth_platform::media::Cmd::Seek(t.position));
@@ -589,16 +630,21 @@ impl App {
     fn wheel(&mut self, h: isize, delta: i32, x: i32, y: i32) {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].point(x, y);
-        let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
-        let bar = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(Island::Pill | Island::Status)));
-        if bar {
-            // Fine wheels send many small steps.
-            self.turned += delta;
-            let steps = self.turned / 60;
+        let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else {
+            self.turned = VolumeWheel::default();
+            return;
+        };
+        let speaker = place.and_then(|p| self.screens[n].spot(slot, p)).is_some_and(|(spot, _)| wheel_target(&spot.act));
+        if speaker && !self.st.sound.device.is_empty() && matches!(self.grab, Grab::None) && !win::held(VK_CONTROL) && !win::held(VK_MENU) {
+            let step = if win::held(VK_SHIFT) { 1 } else { self.st.cfg.bar.volume_step };
+            let steps = self.turned.turn(Instant::now(), h, slot, delta, step);
             if steps != 0 {
-                self.turned -= steps * 60;
                 self.volume(steps);
             }
+            return;
+        }
+        self.turned = VolumeWheel::default();
+        if matches!(slot, Slot::Bar(_)) {
             return;
         }
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
@@ -611,15 +657,24 @@ impl App {
     }
     /// Louder or quieter, and show how much.
     pub fn volume(&mut self, steps: i32) {
-        let _ = self.to.audio.send(audio::Cmd::Step(steps));
-        self.st.sound.volume = (self.st.sound.volume + steps as f32 / 100.0).clamp(0.0, 1.0);
-        if steps > 0 {
-            self.st.sound.muted = false;
+        if self.st.sound.device.is_empty() {
+            return;
         }
+        let _ = self.to.audio.send(audio::Cmd::Step(self.st.sound.device.clone(), steps));
+        self.st.sound.volume = (self.st.sound.volume + steps as f32 / 100.0).clamp(0.0, 1.0);
+        self.volume_shown();
+    }
+    pub fn mute(&mut self) {
+        if self.st.sound.device.is_empty() {
+            return;
+        }
+        self.st.sound.muted ^= true;
+        let _ = self.to.audio.send(audio::Cmd::Mute(self.st.sound.device.clone(), self.st.sound.muted));
         self.volume_shown();
     }
     fn volume_shown(&mut self) {
-        self.st.volume_until = Some(Instant::now() + Duration::from_millis(1500));
+        self.hide_tip();
+        self.st.volume_until = (!matches!(self.panel(), Some(What::Quick(Quick::Volume | Quick::Main | Quick::Sound)))).then(|| Instant::now() + Duration::from_millis(1500));
         self.dirty |= topic::SOUND | topic::PILL;
     }
 
@@ -894,6 +949,11 @@ impl App {
         let Some((w, slot, p)) = self.focus else { return false };
         let Some(n) = self.index(w) else { return false };
         let Some((Act::Slide(s), v)) = self.screens[n].spot(slot, p).map(|(s, _)| (s.act.clone(), s.value)) else { return false };
+        if s == Slide::Volume {
+            let step = if win::held(VK_SHIFT) { 1 } else { i32::from(self.st.cfg.bar.volume_step) };
+            self.volume(if by > 0.0 { step } else { -step });
+            return true;
+        }
         self.slide_to(&s, (v + by).clamp(0.0, 1.0));
         self.slide_end(&s);
         true
@@ -983,11 +1043,7 @@ impl App {
             }
             Key::VolumeUp => self.volume(2),
             Key::VolumeDown => self.volume(-2),
-            Key::Mute => {
-                let _ = self.to.audio.send(audio::Cmd::ToggleMute);
-                self.st.sound.muted ^= true;
-                self.volume_shown();
-            }
+            Key::Mute => self.mute(),
             Key::Switch(back) => {
                 if self.st.switch.is_empty() {
                     self.windows();
@@ -1185,6 +1241,33 @@ fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_deltas_stay_with_the_same_gesture() {
+        let mut wheel = VolumeWheel::default();
+        let t = Instant::now();
+        let speaker = Slot::Bar(Island::Status);
+        for amount in [15, 30, 45] {
+            assert_eq!(wheel.turn(t, 1, speaker, amount, 2), 0);
+        }
+        assert_eq!(wheel.turn(t, 1, speaker, 30, 2), 2);
+        assert_eq!(wheel.turn(t, 1, speaker, -240, 2), -4);
+        for (window, slot, delta, step) in [(1, speaker, 90, 2), (1, speaker, -90, 2), (1, speaker, -90, 1), (2, speaker, -90, 1), (2, Slot::Pop, -90, 1)] {
+            assert_eq!(wheel.turn(t, window, slot, delta, step), 0);
+        }
+        assert_eq!(wheel.turn(t + Duration::from_secs(1), 2, Slot::Pop, -90, 1), 0);
+        assert_eq!(wheel.turn(t + Duration::from_secs(1), 2, Slot::Pop, -30, 1), -1);
+        assert_eq!(wheel.turn(t + Duration::from_secs(1), 2, Slot::Pop, 120, 5), 5);
+    }
+
+    #[test]
+    fn only_the_speaker_and_master_slider_adjust_sound() {
+        assert!(wheel_target(&Act::Toggle(What::Quick(Quick::Volume))));
+        assert!(wheel_target(&Act::Slide(Slide::Volume)));
+        for act in [Act::Toggle(What::Home), Act::Toggle(What::Quick(Quick::Power)), Act::Toggle(What::Quick(Quick::Main)), Act::NextInputLanguage, Act::Slide(Slide::App("test".into()))] {
+            assert!(!wheel_target(&act));
+        }
+    }
 
     #[test]
     fn win_b_skips_controls_and_hidden_icons() {

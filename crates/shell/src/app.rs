@@ -174,7 +174,7 @@ pub struct App {
     /// Cursor position when the switcher opened; hover selection waits until it moves.
     pub switch_cursor: Option<(i32, i32)>,
     /// Parts of a wheel step not used yet.
-    pub turned: i32,
+    pub turned: crate::input::VolumeWheel,
     pub grab: crate::input::Grab,
     pub focus_tray: bool,
     pub focus: Option<(isize, Slot, Place)>,
@@ -182,6 +182,7 @@ pub struct App {
     pub focus_name: String,
     /// The panel was opened by pointing, so it leaves with the pointer and never takes the keyboard.
     pub soft: bool,
+    watching_audio: bool,
     /// Whose keyboard it was before a panel took it.
     before: isize,
     active: bool,
@@ -193,6 +194,7 @@ pub struct App {
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
+    intent: crate::reveal::Intent,
     pub game: bool,
     visible: bool,
     listening: bool,
@@ -245,8 +247,8 @@ impl App {
         crate::win10::settings(&mut cfg);
         let look = util::system_look();
         select_language(cfg.general.language, look.polish);
-        if crate::replacement::requested() && (cfg.bar.edge != Edge::Bottom || cfg.bar.hide != Hide::Never) {
-            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, tr("Place Smooth at the bottom and turn off auto-hide.")));
+        if crate::replacement::requested() && cfg.bar.edge != Edge::Bottom {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, tr("Place Smooth at the bottom to replace the taskbar.")));
         }
         win::register()?;
         let host = win::host()?;
@@ -295,12 +297,13 @@ impl App {
             pointer: None,
             last: (0, 0),
             switch_cursor: None,
-            turned: 0,
+            turned: Default::default(),
             grab: crate::input::Grab::None,
             focus_tray: false,
             focus: None,
             focus_name: String::new(),
             soft: false,
+            watching_audio: false,
             before: 0,
             passing: None,
             active: false,
@@ -308,6 +311,7 @@ impl App {
             covered: vec![],
             reached: vec![],
             revealed: None,
+            intent: Default::default(),
             game: false,
             visible: true,
             listening: false,
@@ -638,12 +642,7 @@ impl App {
                     self.close(false);
                 }
             }
-            Tick::Reveal => {
-                if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
-                    self.revealed = Some(s.m.id);
-                    self.look_around();
-                }
-            }
+            Tick::Reveal => self.check_edge(),
             Tick::Hop => self.hop(),
             Tick::Switcher => self.open_switcher(),
             Tick::Apps => {
@@ -816,6 +815,34 @@ impl App {
     fn shell(&mut self, code: u32, h: isize) {
         const ACTIVATED: [u32; 2] = [4, 0x8004];
         const FLASH: u32 = 0x8006;
+        const REDRAW: u32 = 6;
+        if code == REDRAW {
+            // Browsers and terminals can update their title on every frame.
+            // A title change never needs to repaint the entire dock. Keep the
+            // caption current for previews, and coalesce any other metadata.
+            let delay = if let Some(window) = self.st.wins.iter_mut().find(|w| w.hwnd == h) {
+                let title = wins::title(h);
+                if title.is_empty() {
+                    40
+                } else {
+                    if window.title != title {
+                        window.title = title;
+                        self.dirty |= match self.panel() {
+                            Some(What::Windows(_) | What::Start | What::Widget(Island::Apps)) => topic::APPS,
+                            Some(What::Switcher) => topic::VIEW,
+                            _ => 0,
+                        };
+                    }
+                    1000
+                }
+            } else {
+                // A title can be the first indication of a new window.
+                120
+            };
+            // Earlier timers for activation, creation or removal still win.
+            self.after(Tick::Windows, delay);
+            return;
+        }
         if code == FLASH && self.pass_to(h) {
             return;
         }
@@ -965,7 +992,15 @@ impl App {
             Msg::Sound(s) => {
                 // While a slider is being dragged it knows better.
                 let mine = matches!(&self.grab, crate::input::Grab::Slide(Slide::Volume | Slide::App(_), ..));
-                if !mine && st.sound != s {
+                let changed = st.sound.device != s.device;
+                if changed {
+                    self.turned = Default::default();
+                    if mine {
+                        self.grab = crate::input::Grab::None;
+                        win::capture(None);
+                    }
+                }
+                if (!mine || changed) && st.sound != s {
                     st.sound = s;
                     self.dirty |= topic::SOUND;
                 }
@@ -1273,6 +1308,10 @@ impl App {
     pub fn start_over(&mut self) {
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.grab = crate::input::Grab::None;
+        self.revealed = None;
+        self.intent = Default::default();
+        self.turned = Default::default();
+        self.watch_mixer(false);
         self.gfx.recover();
         if self.build().is_ok() {
             if self.failed >= GIVE_BACK {
@@ -1457,21 +1496,16 @@ impl App {
             }
             self.dirty |= topic::CLOCK;
         }
-        if let Some(m) = self.revealed {
-            // Shown by the pointer at the edge; hidden again once the pointer is elsewhere.
-            let near = !covered.contains(&m) && self.screens.iter().any(|s| s.m.id == m && self.near(s));
-            let busy = self.shown.panel.is_some() || self.shown.menu.is_some() || !matches!(self.grab, crate::input::Grab::None);
-            if !near && !busy {
-                self.revealed = None;
-            } else {
-                self.after(Tick::Look, 400);
-            }
+        if self.revealed.is_some_and(|id| covered.contains(&id) || !(self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id))) {
+            self.revealed = None;
+            self.intent = Default::default();
         }
         self.covered = covered;
         self.aside();
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
+        let mut watch_edge = false;
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let full = self.covered.contains(&id);
@@ -1479,9 +1513,10 @@ impl App {
             let s = &self.screens[n];
             let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
             // It does not leave from under the pointer, except for something that is full screen.
+            watch_edge |= away && !full;
             if away && !full && s.side == Side::Here && self.revealed.is_none() && self.near(s) {
                 self.revealed = Some(id);
-                self.after(Tick::Look, 400);
+                self.intent = Default::default();
             }
             let s = &self.screens[n];
             let panel = self.shown.panel.as_ref().filter(|p| p.monitor == id).map(|p| in_the_middle(&p.what));
@@ -1507,7 +1542,49 @@ impl App {
                 self.after(Tick::Look, 400);
             }
         }
+        if watch_edge && !self.game {
+            self.after(Tick::Reveal, crate::reveal::POLL_MS);
+        } else {
+            self.intent = Default::default();
+            self.revealed = None;
+            self.cancel(Tick::Reveal);
+        }
     }
+
+    fn check_edge(&mut self) {
+        if self.game || self.st.cfg.bar.hide == Hide::Never {
+            return;
+        }
+        let now = Instant::now();
+        let point = self.pointer();
+        let busy = self.shown.panel.is_some() || self.shown.menu.is_some() || self.shown.picker.is_some() || !matches!(self.grab, crate::input::Grab::None);
+        let edge = if busy {
+            None
+        } else {
+            self.screens
+                .iter()
+                .find(|s| {
+                    s.side != Side::Here && !self.covered.contains(&s.m.id) && crate::reveal::at_edge(&s.m, s.scale, self.st.cfg.bar.edge, point) && (self.run.hands_off || !crate::reveal::dragging())
+                })
+                .map(|s| s.m.id)
+        };
+        if let Some(id) = self.intent.reveal(now, edge) {
+            self.revealed = Some(id);
+            // Verify fullscreen status once, not on every pointer sample.
+            self.look_around();
+            return;
+        }
+        if let Some(id) = self.revealed {
+            let keep = busy || self.screens.iter().any(|s| s.m.id == id && self.near(s));
+            if self.intent.conceal(now, keep) {
+                self.revealed = None;
+                self.aside();
+                return;
+            }
+        }
+        self.after(Tick::Reveal, crate::reveal::POLL_MS);
+    }
+
     /// Has the pill something to say that is worth coming out for? Over a video only the volume is.
     fn news(&self, full: bool) -> bool {
         let (st, now) = (&self.st, Instant::now());
@@ -1525,21 +1602,13 @@ impl App {
             util::cursor()
         }
     }
-    /// How far the pointer is from the edge the bar is at, if it is on that screen.
-    pub fn depth(&self, s: &Overlay) -> Option<i32> {
-        let (x, y) = self.pointer();
-        (util::monitor_at(x, y) == s.m.id).then_some(if self.st.cfg.bar.edge == Edge::Bottom { s.m.y + s.m.h - y } else { y - s.m.y })
-    }
     /// Where along the bar the pointer is, if it is on that screen.
     fn along(&self, s: &Overlay) -> Option<f32> {
         let (x, y) = self.pointer();
         (util::monitor_at(x, y) == s.m.id).then(|| s.point(x - s.m.x, 0).0)
     }
-    pub fn at_edge(&self, s: &Overlay) -> bool {
-        self.depth(s).is_some_and(|d| (d as f32) <= (6.0 * s.scale).max(4.0))
-    }
     fn near(&self, s: &Overlay) -> bool {
-        self.depth(s).is_some_and(|d| (d as f32) < 80.0 * s.scale)
+        crate::reveal::depth(&s.m, self.st.cfg.bar.edge, self.pointer()).is_some_and(|d| (d as f32) < 80.0 * s.scale)
     }
 
     fn power(&mut self) {
@@ -1608,12 +1677,20 @@ impl App {
                 return s.island(island).or_else(|| s.island(Island::Pill)).or_else(|| s.island(Island::Status));
             }
             // Keyboard shortcuts and deeper Quick settings pages use the same button as a click.
-            let target = if matches!(what, What::Quick(_)) { &What::Quick(Quick::Main) } else { &what };
+            let target = match what {
+                What::Quick(Quick::Volume | Quick::Sound) => &What::Quick(Quick::Volume),
+                What::Quick(Quick::Power) => &What::Quick(Quick::Power),
+                What::Quick(_) => &What::Quick(Quick::Main),
+                _ => &what,
+            };
             let bar = s.surface(Slot::Bar(island)).or_else(|| s.surface(Slot::Bar(Island::Pill))).or_else(|| s.surface(Slot::Bar(Island::Status)))?;
             let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
         });
         let fresh = self.panel() != Some(&what);
+        if fresh {
+            self.st.back_to_volume = what == What::Quick(Quick::Sound) && self.panel() == Some(&What::Quick(Quick::Volume));
+        }
         let was = std::mem::take(&mut self.soft);
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
         self.passing = None;
@@ -1642,16 +1719,23 @@ impl App {
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        self.watch_mixer(false);
         self.shown.panel = Some(Panel { what, monitor, from });
         self.shown.tip = None;
         self.soft = true;
         self.dirty |= topic::VIEW;
     }
+    pub fn watch_mixer(&mut self, on: bool) {
+        if self.watching_audio != on {
+            self.watching_audio = on;
+            let _ = self.to.audio.send(audio::Cmd::Watch(on));
+        }
+    }
+
     /// Have ready what a panel is going to show.
     fn prepare(&mut self, w: &What) {
         self.st.mixer = false;
-        let watch = matches!(w, What::Quick(Quick::Sound));
-        let _ = self.to.audio.send(audio::Cmd::Watch(watch));
+        self.watch_mixer(matches!(w, What::Quick(Quick::Sound)));
         match w {
             What::Start => {
                 self.st.drafts.insert(Field::Search, TextBox::default());
@@ -1667,6 +1751,11 @@ impl App {
                 self.st.day = self.st.today();
                 self.st.now = util::local_now();
             }
+            What::Quick(Quick::Volume) => {
+                self.st.volume_until = None;
+                let _ = self.to.audio.send(audio::Cmd::Refresh);
+            }
+            What::Quick(Quick::Sound) => {}
             What::Quick(q) => {
                 self.st.mode = power::mode();
                 self.st.plans = power::plans();
@@ -1716,7 +1805,7 @@ impl App {
         if matches!(p.what, What::Welcome(_)) && !self.st.cfg.general.welcomed {
             self.set(|c| c.general.welcomed = true);
         }
-        let _ = self.to.audio.send(audio::Cmd::Watch(false));
+        self.watch_mixer(false);
         self.focus = None;
         self.soft = false;
         self.switch_cursor = None;
@@ -1754,9 +1843,9 @@ impl App {
             }
         }
     }
-    /// Whether this is already open, in any of its variants.
+    /// A different quick page is a direct switch, even on the same monitor.
     pub fn is_open(&self, w: &What, monitor: isize) -> bool {
-        self.shown.panel.as_ref().is_some_and(|p| p.monitor == monitor && (p.what == *w || matches!((&p.what, w), (What::Quick(_), What::Quick(_)))))
+        self.shown.panel.as_ref().is_some_and(|p| p.monitor == monitor && p.what == *w)
     }
 
     // Things that happen to the user.
@@ -2072,6 +2161,7 @@ impl App {
         }
         if was.general.size != now.general.size
             || was.bar.edge != now.bar.edge
+            || (was.bar.hide == Hide::Never) != (now.bar.hide == Hide::Never)
             || was.bar.all_screens != now.bar.all_screens
             || was.bar.fit_taskbar != now.bar.fit_taskbar && crate::replacement::active()
         {
@@ -2176,8 +2266,8 @@ impl App {
         if self.run.hands_off || crate::win10::checking() {
             return;
         }
-        if !crate::replacement::active() && (self.st.cfg.bar.edge != Edge::Bottom || self.st.cfg.bar.hide != Hide::Never) {
-            self.say("Smooth Win10", tr("Place Smooth at the bottom and turn off auto-hide."));
+        if !crate::replacement::active() && self.st.cfg.bar.edge != Edge::Bottom {
+            self.say("Smooth Win10", tr("Place Smooth at the bottom to replace the taskbar."));
             return;
         }
         if let Some(session) = self.replacement.as_mut() {
@@ -2230,6 +2320,10 @@ impl App {
         self.before
     }
 }
+
+#[cfg(test)]
+#[path = "interaction_test.rs"]
+mod interaction_test;
 
 /// Start the interface and stay in it until the end.
 pub fn start(run: Run) -> Result<()> {

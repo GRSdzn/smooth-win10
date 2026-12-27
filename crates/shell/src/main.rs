@@ -15,6 +15,7 @@ mod pick;
 mod portable;
 mod render;
 mod replacement;
+mod reveal;
 mod search;
 mod state;
 mod surface;

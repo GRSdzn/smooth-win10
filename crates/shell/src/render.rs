@@ -166,7 +166,7 @@ fn verify_overlay(gfx: &Rc<Gfx>, monitor: &os::util::Monitor) -> Result<()> {
         }
         // Check the whole row without invoking Explorer, launching apps or changing settings.
         let mut language = false;
-        let mut actions = [false; 3];
+        let mut actions = [false; 4];
         let mut app_buttons = 0;
         for section in [slot, Slot::Bar(Island::Status)] {
             let surface = o.surface(section).ok_or_else(|| fail("Missing bar section"))?;
@@ -188,6 +188,7 @@ fn verify_overlay(gfx: &Rc<Gfx>, monitor: &os::util::Monitor) -> Result<()> {
                     Act::Win10Tray => actions[0] = true,
                     Act::Toggle(What::Quick(Quick::Main)) => actions[1] = true,
                     Act::Toggle(What::Home) => actions[2] = true,
+                    Act::Toggle(What::Quick(Quick::Volume)) => actions[3] = matches!(spot.alt, Act::Open(What::Quick(Quick::Sound))),
                     Act::App(id) => {
                         let expected = apps.x + apps.h / 2.0 + (app_buttons as f32 + 1.0) * st.cfg.bar.slot_width();
                         if (r.cx() - expected).abs() > 0.1 || spot.pic.as_ref() != Some(id) {
@@ -203,7 +204,7 @@ fn verify_overlay(gfx: &Rc<Gfx>, monitor: &os::util::Monitor) -> Result<()> {
             return Err(fail("Incorrect input language button visibility"));
         }
         if !actions.iter().all(|v| *v) || app_buttons != o.ctx.apps.min(st.tasks_on(o.ctx.monitor).len()) {
-            return Err(fail("Missing app, tray, quick settings or clock button"));
+            return Err(fail("Missing app, tray, quick settings, clock or volume button"));
         }
         let x = apps.x + apps.h / 2.0;
         let (hit, Some(place)) = o.hit(&st, x, apps.cy()).ok_or_else(|| fail("Start is outside hit region"))? else { return Err(fail("Start has no click action")) };
@@ -251,7 +252,7 @@ fn verify_overlay(gfx: &Rc<Gfx>, monitor: &os::util::Monitor) -> Result<()> {
         })
         .ok_or_else(|| fail("App surface disappeared"))??;
         let mut pages = vec![What::Start, What::Home];
-        pages.extend([Quick::Main, Quick::Wifi, Quick::Sound, Quick::Bluetooth, Quick::Power].map(What::Quick));
+        pages.extend([Quick::Main, Quick::Wifi, Quick::Volume, Quick::Sound, Quick::Bluetooth, Quick::Power].map(What::Quick));
         pages.extend([Island::Cpu, Island::Memory, Island::Disk, Island::Network, Island::Apps, Island::Wallpaper, Island::Github].map(What::Widget));
         pages.extend(Page::ALL.into_iter().filter(|p| !matches!(p, Page::Ai | Page::Alerts)).map(What::Settings));
         for what in pages {
@@ -266,6 +267,33 @@ fn verify_overlay(gfx: &Rc<Gfx>, monitor: &os::util::Monitor) -> Result<()> {
             }
             if ![r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()) || r.x < 0.0 || r.y < 0.0 || r.right() > o.ctx.w + 0.1 || r.bottom() > o.ctx.h + 0.1 {
                 return Err(fail(&format!("Panel outside display: {what:?} {r:?}")));
+            }
+            if what == What::Quick(Quick::Sound) {
+                let page = &o.surface(target).ok_or_else(|| fail("Missing mixer"))?.page;
+                let saved = st.sound.sessions.iter().find(|s| s.muted).ok_or_else(|| fail("Missing muted fixture"))?;
+                if !page.order().iter().filter_map(|place| page.spot(*place)).any(|spot| matches!(&spot.act, Act::Slide(Slide::App(exe)) if *exe == saved.exe) && spot.value == saved.volume) {
+                    return Err(fail("Muted application lost its stored level"));
+                }
+            }
+            if what == What::Quick(Quick::Volume) {
+                let mut controls = [false; 5];
+                for place in o.surface(target).unwrap().page.order() {
+                    let (spot, b) = o.spot(target, place).ok_or_else(|| fail("Missing volume control"))?;
+                    if spot.label.is_empty() || !r.contains(b.cx(), b.cy()) || o.hit(&st, b.cx(), b.cy()) != Some((target, Some(place))) {
+                        return Err(fail(&format!("Bad volume target {} {b:?}", spot.label)));
+                    }
+                    match spot.act {
+                        Act::Mute => controls[0] = true,
+                        Act::VolumeStep(-1) => controls[1] = true,
+                        Act::VolumeStep(1) => controls[2] = true,
+                        Act::Slide(Slide::Volume) => controls[3] = b.w > 64.0,
+                        Act::Open(What::Quick(Quick::Sound)) => controls[4] = true,
+                        _ => {}
+                    }
+                }
+                if !controls.into_iter().all(|v| v) {
+                    return Err(fail("Missing quick volume controls"));
+                }
             }
             o.with(&st, motion, target, |cx, surface| -> Result<()> {
                 if matches!(what, What::Settings(Page::Motion | Page::Dock | Page::Search | Page::Bar | Page::General)) {
@@ -329,6 +357,24 @@ fn verify_overlay(gfx: &Rc<Gfx>, monitor: &os::util::Monitor) -> Result<()> {
                 return Err(fail("Bad floating offset"));
             }
         }
+    }
+    // Auto-hide must leave the edge to other apps, including during a quick reversal.
+    for hide in [smooth_core::config::Hide::Always, smooth_core::config::Hide::Covered] {
+        let saved = st.cfg.bar.hide;
+        st.cfg.bar.hide = hide;
+        let mut floating = Overlay::new(gfx, &st, monitor)?;
+        let motion = Motion::default();
+        floating.refresh(&st, motion, &plain, views::topic::ALL)?;
+        let apps = floating.island(Island::Apps).ok_or_else(|| fail("Missing floating dock"))?;
+        for side in [crate::overlay::Side::Gone, crate::overlay::Side::Here, crate::overlay::Side::Gone] {
+            floating.step_aside(&st, motion, side, None);
+            if floating.ctx.strip.is_some() || floating.hit(&st, apps.cx(), floating.ctx.h - 0.5).is_some() || floating.hit(&st, apps.cx(), apps.cy()).is_some() != (side == crate::overlay::Side::Here)
+            {
+                return Err(fail("Hidden dock intercepted a click or failed to reveal"));
+            }
+        }
+        floating.tick(Instant::now() + Duration::from_secs(2));
+        st.cfg.bar.hide = saved;
     }
     // Drive the real media surface using the demo track. Never capture audio in this check.
     st.track = song;
@@ -479,6 +525,16 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 st.sound.sessions.clear();
             }
             What::Quick(Quick::Main)
+        }
+        "volume" | "volume-muted" | "volume-off" | "volume-long" => {
+            st.sound.muted = name == "volume-muted";
+            if name == "volume-off" {
+                st.sound = Default::default();
+            } else if name == "volume-long" {
+                st.sound.devices[0].name = "Наушники (Realtek High Definition Audio USB Audio Device)".into();
+                st.sound.volume = 1.0;
+            }
+            What::Quick(Quick::Volume)
         }
         "sound" => What::Quick(Quick::Sound),
         "power" => What::Quick(Quick::Power),
@@ -899,7 +955,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         volume: 0.62,
         muted: false,
         device: "a".into(),
-        devices: vec![dev("a", "Headphones", true), dev("b", "Desk speakers", false)],
+        devices: vec![dev("a", tr("Headphones"), true), dev("b", tr("Desk speakers"), false)],
         sessions: vec![ses(r"C:\Windows\explorer.exe", 0.8, false), ses(r"C:\Windows\notepad.exe", 0.4, true), ses("", 0.5, false)],
     };
     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };

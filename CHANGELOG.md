@@ -1,5 +1,15 @@
 # Smooth Win10 changes
 
+## 0.2.0-alpha.1
+
+27 December 2026 · Windows 10 x64 · development build
+
+- Click the speaker for a compact slider with mute, percentage, output name and mixer. Use the wheel for 1%, 2% or 5% steps. Shift uses 1%. Middle-click toggles mute and right-click opens the mixer.
+- Keep mute when changing levels. Bind writes to the selected output and reconcile the slider with Windows after release. Only poll sessions while a mixer is open.
+- Open power controls directly from the battery. Keep the clock and network controls independent of the volume wheel.
+- Allow Smooth auto-hide during temporary replacement. Slide all groups together, pass clicks through the hidden edge, and respect reduced motion. Windows can still reserve space for its taskbar.
+- Add English, Russian and Polish labels and regression checks for controls, device switches, rapid reversals and input regions.
+
 ## 0.1.0-alpha
 
 26 December 2026 · Windows 10 x64

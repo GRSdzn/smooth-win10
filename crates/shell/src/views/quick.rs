@@ -50,6 +50,96 @@ fn brightness_never_controls_a_different_screen() {
     assert_eq!(brightness(&st, ctx).unwrap().level, 0.3);
 }
 
+const VOLUME_WIDTH: f32 = 344.0;
+const VOLUME_HEADER: f32 = 42.0;
+const VOLUME_CONTROL: f32 = 36.0;
+const VOLUME_HEIGHT: f32 = 2.0 * PAD + VOLUME_HEADER + 8.0 + VOLUME_CONTROL;
+
+/// A working endpoint can outlive its entry in a device list being refreshed.
+fn output(sound: &smooth_platform::audio::Sound) -> (&str, char) {
+    if sound.device.is_empty() {
+        return (tr("No output"), g::MUTE);
+    }
+    let device = sound.devices.iter().find(|d| d.id == sound.device);
+    let name = device.map(|d| d.name.trim()).filter(|name| !name.is_empty()).unwrap_or_else(|| tr("Sound"));
+    let glyph = if device.is_some_and(|d| d.headphones) { g::HEADPHONES } else { g::SPEAKER };
+    (name, glyph)
+}
+
+fn volume_row(mut r: Rect, trailing: f32) -> [Rect; 3] {
+    let first = r.cut_left(VOLUME_CONTROL);
+    let last = r.cut_right(trailing);
+    r.cut_left(6.0);
+    r.cut_right(6.0);
+    [first, r, last]
+}
+
+fn volume_step(ui: &mut Ui, r: Rect, direction: i32) {
+    let label = if direction < 0 { tr("Decrease volume") } else { tr("Increase volume") };
+    ui.p.fill(rect(r.cx() - 6.0, r.cy() - 0.75, 12.0, 1.5), 0.75, ui.c.text);
+    if direction > 0 {
+        ui.p.fill(rect(r.cx() - 0.75, r.cy() - 6.0, 1.5, 12.0), 0.75, ui.c.text);
+    }
+    ui.spot(r, label, r.h / 2.0, Act::VolumeStep(direction)).tip = Some(label.into());
+}
+
+fn volume(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let sound = &st.sound;
+    let (name, _) = output(sound);
+    let more = Act::Open(What::Quick(Quick::Sound));
+    // Keep an actionable fallback if a very small work area cannot fit the slider.
+    if a.w < 144.0 || a.h < VOLUME_HEADER + VOLUME_CONTROL {
+        ui.button(a, None, name, Kind::Normal, more);
+        return;
+    }
+    let header = a.cut_top(VOLUME_HEADER);
+    let row = a.cut_bottom(VOLUME_CONTROL);
+    if sound.device.is_empty() {
+        let mut title = header;
+        ui.p.icon(g::MUTE, title.cut_left(38.0), 16.0, c.dim);
+        ui.p.icon(g::RIGHT, title.cut_right(24.0), 11.0, c.dim);
+        ui.text(name, title, 13.0, 600, c.text);
+        let spot = ui.spot(header, tr("Sound"), 12.0, more);
+        spot.detail = name.into();
+        spot.tip = Some(spot.detail.clone());
+        ui.button(row, Some(g::SETTINGS), tr("Settings"), Kind::Normal, Act::Url("ms-settings:sound".into()));
+        return;
+    }
+    let [mute, output, level] = volume_row(header, 54.0);
+    let muted = sound.muted;
+    let toggle = if muted { tr("Unmute") } else { tr("Mute") };
+    let button = mute.center(VOLUME_CONTROL, VOLUME_CONTROL);
+    ui.p.fill(button, button.h / 2.0, if muted { c.accent } else { c.track });
+    ui.p.icon(volume_glyph(st), button, 16.0, if muted { c.on_accent } else { c.text });
+    // A check box keeps its accessible name when the available action changes.
+    let spot = ui.spot(button, tr("Mute"), button.h / 2.0, Act::Mute);
+    spot.role = Role::Toggle(muted);
+    spot.tip = Some(toggle.into());
+
+    // This single button opens the device list and per-application mixer.
+    let mut text = output.inset(6.0, 0.0);
+    ui.p.icon(g::RIGHT, text.cut_right(16.0), 11.0, c.dim);
+    ui.text(name, text.cut_top(22.0), 13.5, 600, c.text);
+    ui.text(tr("Volume mixer"), text, 12.0, 400, c.dim);
+    let spot = ui.spot(output, tr("Sound"), 12.0, more);
+    spot.detail = format!("{name} · {}", tr("Volume mixer"));
+    spot.tip = Some(spot.detail.clone());
+    ui.right(&percent(sound.volume), level.inset(2.0, 0.0), 17.0, 600, if muted { c.dim } else { c.text });
+
+    let [minus, slider, plus] = volume_row(row, VOLUME_CONTROL);
+    volume_step(ui, minus, -1);
+    ui.slider(slider, sound.volume, None, tr("Volume"), Slide::Volume);
+    // Mark the value at the same position as the pointer, including the two rounded ends.
+    let x = slider.x + slider.h / 2.0 + (slider.w - slider.h) * sound.volume.clamp(0.0, 1.0);
+    ui.p.fill(rect(x - 1.5, slider.cy() - 7.0, 3.0, 14.0), 1.5, c.on_accent);
+    volume_step(ui, plus, 1);
+}
+
+fn sound_height(st: &State) -> f32 {
+    28.0 + st.sound.devices.len().max(1) as f32 * 44.0 + 44.0 + session_height(st)
+}
+
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
         Quick::Main => {
@@ -59,7 +149,8 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
         }
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
-        Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
+        Quick::Volume => return (VOLUME_WIDTH.min((ctx.w - 2.0 * crate::layout::MARGIN).max(1.0)), VOLUME_HEIGHT.min(crate::layout::panel_height(st, ctx))),
+        Quick::Sound => (PAD * 2.0 + 48.0 + sound_height(st)).min(620.0),
         Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
     };
     (W, h.min(ctx.h - 24.0))
@@ -81,11 +172,11 @@ pub fn draw(ui: &mut Ui, q: Quick) {
         }
         Quick::Wifi => wifi(ui, a),
         Quick::Bluetooth => bluetooth(ui, a),
+        Quick::Volume => volume(ui, a),
         Quick::Sound => {
             let mut a = a;
             head(ui, &mut a, tr("Sound"), None);
-            let st = ui.st;
-            ui.out.body = Some((a, 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)));
+            ui.out.body = Some((a, sound_height(ui.st)));
         }
         Quick::Power => power(ui, a),
     }
@@ -94,7 +185,8 @@ pub fn draw(ui: &mut Ui, q: Quick) {
 fn head(ui: &mut Ui, a: &mut Rect, title: &str, switch: Option<(bool, Act)>) {
     let mut h = a.cut_top(36.0);
     a.cut_top(12.0);
-    ui.icon_button(h.cut_left(34.0).center(32.0, 32.0), g::BACK, tr("Back"), Act::Open(What::Quick(Quick::Main)));
+    let back = if ui.st.back_to_volume { Quick::Volume } else { Quick::Main };
+    ui.icon_button(h.cut_left(34.0).center(32.0, 32.0), g::BACK, tr("Back"), Act::Open(What::Quick(back)));
     h.cut_left(8.0);
     if let Some((on, act)) = switch {
         ui.toggle(h.cut_right(46.0), 0.0, 12.0, on, title, act);
@@ -179,17 +271,9 @@ fn main(ui: &mut Ui, mut a: Rect) {
     wide(ui, row[1], g::BLUETOOTH, "Bluetooth", sub, bt, toggle, n.bluetooth.map(|_| Act::Open(What::Quick(Quick::Bluetooth))));
     a.cut_top(8.0);
     let row = a.cut_top(62.0).columns(2, 8.0);
-    let out = st.sound.devices.iter().find(|d| d.id == st.sound.device);
-    wide(
-        ui,
-        row[0],
-        if out.is_some_and(|d| d.headphones) { g::HEADPHONES } else { g::SPEAKER },
-        tr("Sound"),
-        out.map_or(tr("No output"), |d| &d.name),
-        !st.sound.muted && out.is_some(),
-        if out.is_some() { Act::Mute } else { Act::Url("ms-settings:sound".into()) },
-        Some(Act::Open(What::Quick(Quick::Sound))),
-    );
+    let (name, glyph) = output(&st.sound);
+    let available = !st.sound.device.is_empty();
+    wide(ui, row[0], glyph, tr("Sound"), name, !st.sound.muted && available, if available { Act::Mute } else { Act::Url("ms-settings:sound".into()) }, Some(Act::Open(What::Quick(Quick::Sound))));
     let plan = st.mode.map(mode_name).or(st.plans.iter().find(|p| p.active).map(|p| p.name.as_str())).unwrap_or("");
     let saver = st.battery.is_some_and(|b| b.saver) || st.mode == Some(Mode::Efficiency);
     wide(ui, row[1], if saver { g::LEAF } else { g::SPEED }, tr("Power"), plan, saver, Act::Open(What::Quick(Quick::Power)), Some(Act::Open(What::Quick(Quick::Power))));
@@ -201,7 +285,11 @@ fn main(ui: &mut Ui, mut a: Rect) {
     let mut volume = a.cut_top(38.0);
     let button = volume.cut_right(38.0);
     volume.cut_right(6.0);
-    ui.slider(volume, if st.sound.muted { 0.0 } else { st.sound.volume }, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
+    if available {
+        ui.slider(volume, st.sound.volume, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
+    } else {
+        ui.button(volume, Some(g::SETTINGS), tr("No output"), Kind::Normal, Act::Url("ms-settings:sound".into()));
+    }
     a.cut_top(10.0);
 
     let label = tr("Volume mixer");
@@ -423,8 +511,13 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 ui.text(if d.connected { tr("Connected") } else { tr("Paired") }, rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
             }
         }
+        Quick::Volume => {}
         Quick::Sound => {
             ui.text(tr("Play through"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+            if st.sound.devices.is_empty() {
+                let label = if st.sound.device.is_empty() { tr("No output") } else { tr("Settings") };
+                ui.button(a.cut_top(44.0).inset(0.0, 2.0), Some(g::SETTINGS), label, Kind::Normal, Act::Url("ms-settings:sound".into()));
+            }
             for d in &st.sound.devices {
                 let r = a.cut_top(44.0).inset(0.0, 2.0);
                 choice(ui, r, &d.name, d.id == st.sound.device, Act::Output(d.id.clone()));
@@ -466,17 +559,21 @@ fn sessions(ui: &mut Ui, mut a: Rect) {
         ui.spot(i, &format!("{} {name}", if s.muted { tr("Unmute") } else { tr("Mute") }), 9.0, Act::MuteApp(s.exe.clone(), !s.muted)).role = Role::Toggle(s.muted);
         r.cut_left(12.0);
         let mut top = r.cut_top(24.0);
-        let label = if s.muted { tr("Muted").to_string() } else { percent(s.volume) };
+        let level = percent(s.volume);
+        let label = if s.muted { format!("{} · {level}", tr("Muted")) } else { level };
         let width = (ui.p.measure(&label, 11.5, 400) + 6.0).ceil().max(48.0);
         ui.right(&label, top.cut_right(width), 11.5, 400, c.dim);
         top.cut_right(6.0);
         ui.text(&name, top, 12.5, 600, c.text);
         let line = r.cut_top(18.0);
-        let v = if s.muted { 0.0 } else { s.volume };
+        // Muting silences playback without moving the slider to zero. The
+        // full stored value must remain visible and accessible while muted.
+        let v = s.volume.clamp(0.0, 1.0);
+        let color = if s.muted { c.dim } else { c.accent };
         let b = rect(line.x, line.cy() - 3.0, line.w, 6.0);
         ui.p.fill(b, 3.0, c.track);
-        ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), 6.0), 3.0, c.accent);
-        ui.p.circle(b.x + 6.0 + (b.w - 12.0) * v, b.cy(), 7.0, c.accent.mix(c.text, 0.35));
+        ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), 6.0), 3.0, color);
+        ui.p.circle(b.x + 6.0 + (b.w - 12.0) * v, b.cy(), 7.0, color.mix(c.text, 0.35));
         let s = ui.spot(line, &name, 0.0, Act::Slide(Slide::App(s.exe.clone())));
         s.role = Role::Slider;
         s.glow = None;
@@ -487,6 +584,38 @@ fn sessions(ui: &mut Ui, mut a: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_controls_fit_narrow_displays_and_leave_slider_travel() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let st = State::new(Default::default(), look);
+        for w in [208.0, 240.0, 320.0, 375.0, 480.0, 800.0, 1920.0] {
+            let ctx = Ctx { strip: None, apps: 1, monitor: 1, w, h: 360.0 };
+            let (width, height) = size(&st, ctx, Quick::Volume);
+            assert!(width + 2.0 * crate::layout::MARGIN <= w);
+            let mut a = rect(0.0, 0.0, width, height).inset(PAD, PAD);
+            let top = volume_row(a.cut_top(VOLUME_HEADER), 54.0);
+            let bottom = volume_row(a.cut_bottom(VOLUME_CONTROL), VOLUME_CONTROL);
+            assert!(a.h >= 8.0);
+            assert!(bottom[1].w > bottom[1].h);
+            for row in [top, bottom] {
+                assert!(row.iter().all(|r| r.x >= PAD && r.right() <= width - PAD && r.w > 0.0));
+                assert!(row.windows(2).all(|p| p[0].right() < p[1].x));
+            }
+        }
+    }
+
+    #[test]
+    fn output_uses_the_current_endpoint_even_during_a_device_refresh() {
+        let mut sound = smooth_platform::audio::Sound::default();
+        sound.devices.push(smooth_platform::audio::Device { id: "a".into(), name: "USB".into(), headphones: true });
+        assert_eq!(output(&sound).1, g::MUTE);
+        sound.device = "a".into();
+        assert_eq!(output(&sound), ("USB", g::HEADPHONES));
+        sound.devices.clear();
+        assert_eq!(output(&sound).1, g::SPEAKER);
+        assert!(!output(&sound).0.is_empty());
+    }
 
     #[test]
     fn mixer_keeps_volume_and_tray_in_place() {

@@ -3,7 +3,7 @@ use smooth_core::config::{Agents, Config, Island};
 
 pub fn checking() -> bool {
     static CHECKING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CHECKING.get_or_init(|| std::env::args_os().nth(1).is_some_and(|v| v == "--check-graphics" || v == "--smoke-test"))
+    cfg!(test) || *CHECKING.get_or_init(|| std::env::args_os().nth(1).is_some_and(|v| v == "--check-graphics" || v == "--smoke-test"))
 }
 
 /// Ask Explorer to open its own Windows 10 notification overflow. No tray
@@ -33,7 +33,6 @@ pub fn settings(c: &mut Config) {
     // Reapply after every UI edit as well as when loading an existing config.
     if crate::replacement::active() {
         c.bar.edge = smooth_core::config::Edge::Bottom;
-        c.bar.hide = smooth_core::config::Hide::Never;
     }
     c.general.replace_taskbar = false;
     c.general.win_key = false;

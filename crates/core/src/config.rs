@@ -198,6 +198,7 @@ pub struct Bar {
     pub preview_ms: u64,
     pub show_date: bool,
     pub show_volume: bool,
+    pub volume_step: u8,
     pub show_language: bool,
     pub show_media: bool,
     /// Allow local audio level analysis when the media widget is visible.
@@ -377,6 +378,7 @@ impl Default for Bar {
             preview_ms: 450,
             show_date: true,
             show_volume: false,
+            volume_step: 2,
             show_language: true,
             show_media: true,
             visualizer: false,
@@ -486,6 +488,9 @@ impl Config {
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
         }
+        if !matches!(self.bar.volume_step, 1 | 2 | 5) {
+            self.bar.volume_step = 2;
+        }
         if !matches!(self.bar.slot, 38 | 42 | 48) {
             self.bar.slot = 42;
         }
@@ -548,6 +553,16 @@ mod tests {
         assert!(!c.search.web && !c.search.show_name);
         assert_eq!((c.search.columns, c.search.rows), (4, 4));
         assert_eq!(Config::parse(&toml::to_string(&c).unwrap()), c);
+    }
+
+    #[test]
+    fn volume_step_survives_old_configs_and_rejects_unsafe_values() {
+        assert_eq!(Config::parse("[bar]").bar.volume_step, 2);
+        for (input, expected) in [(0, 2), (1, 1), (2, 2), (3, 2), (5, 5), (99, 2)] {
+            let config = Config::parse(&format!("[bar]\nvolume_step = {input}"));
+            assert_eq!(config.bar.volume_step, expected);
+            assert_eq!(Config::parse(&toml::to_string(&config).unwrap()), config);
+        }
     }
 
     #[test]

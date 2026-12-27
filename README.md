@@ -3,7 +3,7 @@
 <p align="center"><strong>English</strong> &nbsp;·&nbsp; <a href="README.ru.md">Русский</a> &nbsp;·&nbsp; <a href="README.pl.md">Polski</a></p>
 
 <p align="center"><strong>A floating taskbar that leaves your wallpaper in view.</strong><br>
-Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.1.0-alpha &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
+Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.2.0-alpha.1 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
 
 ![CPU graph on the left, Start and running apps in the centre, status and clock on the right](docs/images/bar-en.png)
 
@@ -14,8 +14,11 @@ Smooth Win10 brings [fursonek’s Smooth](https://github.com/fursonek/smooth) to
 <p align="center"><img width="59%" src="docs/images/start-en.png" alt="Dark Start menu with local search, pinned apps and an app grid"> <img width="40%" src="docs/images/quick-en.png" alt="Light quick settings with volume, brightness and wireless controls"></p>
 
 - **Start.** Pin apps, choose four to six columns and switch off web results. Search stays centred as the menu changes size.
-- **Quick settings.** Adjust volume and brightness or open the calendar from the clock. Explorer still owns the system tray.
+- **Volume.** Click the speaker to open the slider. Scroll to adjust the level, hold Shift for 1% steps, middle-click to mute or unmute, or right-click for the mixer.
+- **Auto-hide.** Pick “When in the way” or “Always” under Bar. Pause at the work area edge to reveal the bar. Windows can still reserve its own taskbar space.
 - **Motion.** Choose how icons respond to hover and clicks. The bar itself stays put.
+
+<p align="center"><img width="340" src="docs/images/volume-en.png" alt="Volume controls in one click"></p>
 
 <details>
 <summary><strong>See the animation settings</strong></summary>
@@ -43,7 +46,7 @@ The first launch uses Russian. Right-click the bar, open **Настройки �
 
 ## Temporary replacement
 
-Keep both bars at the bottom of the main display with auto-hide off. Choose **Settings → General → Windows → Replace**. The shortcuts below work for the rest of that session.
+Keep both bars at the bottom of the main display with Windows auto-hide off. Smooth has its own auto-hide setting. Choose **Settings → General → Windows → Replace**. The shortcuts below work for the rest of that session.
 
 | Shortcut | Action |
 | --- | --- |
@@ -60,6 +63,6 @@ Tested on Windows 10 Pro 21H2 x64, build 19044, at 2560 × 1600 and 150% scaling
 
 ## Origin and licence
 
-This independent fork modifies [Smooth v0.5.0](https://github.com/fursonek/smooth/tree/v0.5.0) by **fursonek and contributors**. Windows 10 changes dated 26 December 2026 are distributed under [GPL-3.0-only](LICENSE), without warranty. The `compose`, `motion` and `shapes` crates retain their MIT or Apache-2.0 licences.
+This independent fork modifies [Smooth v0.5.0](https://github.com/fursonek/smooth/tree/v0.5.0) by **fursonek and contributors**. Windows 10 changes dated 27 December 2026 are distributed under [GPL-3.0-only](LICENSE), without warranty. The `compose`, `motion` and `shapes` crates retain their MIT or Apache-2.0 licences.
 
 Weather data by [Open-Meteo](https://open-meteo.com/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Windows is a Microsoft trademark. Microsoft is not affiliated with this project.

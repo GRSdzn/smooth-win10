@@ -9,7 +9,7 @@ use crate::win;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
-use smooth_core::config::{Edge, Island};
+use smooth_core::config::{Bar, Edge, Hide, Island};
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
 use smooth_platform::taskbar::Strip;
@@ -99,6 +99,9 @@ impl Side {
             _ => Side::Gone,
         }
     }
+    fn takes_edge(self, hide: Hide, kept_off: bool) -> bool {
+        hide == Hide::Never && self != Side::Here && !kept_off
+    }
     pub fn shows(self, i: Island) -> bool {
         match self {
             Side::Here => true,
@@ -106,6 +109,21 @@ impl Side {
             Side::Panel | Side::Gone => false,
         }
     }
+}
+
+/// Fitting to rcWork can shrink the DPI scale and trigger another layout as
+/// windows move. Auto-hide floats over the work area at the configured size.
+fn fit_taskbar(bar: &Bar) -> bool {
+    bar.hide == Hide::Never && bar.fit_taskbar
+}
+
+/// In auto-hide mode the screen edge and all gaps belong to the window underneath.
+/// The passive pointer check in App can still reveal the bar.
+fn to_the_edge(bar: &Bar, height: f32, r: Rect) -> Option<Rect> {
+    (bar.hide == Hide::Never).then(|| match bar.edge {
+        Edge::Bottom => rect(r.x, r.cy(), r.w, height - r.cy()),
+        Edge::Top => rect(r.x, 0.0, r.w, r.cy()),
+    })
 }
 
 #[derive(Default, Clone)]
@@ -127,6 +145,64 @@ pub enum Slot {
     Sheet,
     Pop,
     Bar(Island),
+}
+
+/// Fraction of the bar in view. Only consulted on direction changes. The
+/// compositor supplies the actual start value and runs every intermediate frame.
+#[derive(Clone, Copy, Debug)]
+struct Slide {
+    start: Instant,
+    from: f32,
+    to: f32,
+    time: Duration,
+}
+
+impl Slide {
+    fn new(previous: Option<Self>, now: Instant, show: bool, full: Duration) -> Self {
+        let to = if show { 1.0 } else { 0.0 };
+        let from = previous.map_or(1.0 - to, |s| s.exposure(now));
+        Self { start: now, from, to, time: full.mul_f32((to - from).abs()) }
+    }
+
+    fn exposure(self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.start);
+        if elapsed >= self.time {
+            self.to
+        } else {
+            self.from + (self.to - self.from) * elapsed.div_duration_f32(self.time)
+        }
+    }
+
+    fn offset(edge: Edge, scale: f32, exposed: f32) -> f32 {
+        let distance = ((views::bar::H + layout::MARGIN) * scale).ceil();
+        let direction = if edge == Edge::Bottom { 1.0 } else { -1.0 };
+        direction * distance * (1.0 - exposed)
+    }
+
+    fn set(v: &ContainerVisual, edge: Edge, scale: f32, exposed: f32) -> Result<()> {
+        v.SetOffset(windows_numerics::Vector3 { X: 0.0, Y: Self::offset(edge, scale, exposed), Z: 0.0 })?;
+        v.SetOpacity(exposed)
+    }
+
+    fn play(self, v: &ContainerVisual, edge: Edge, scale: f32) -> Result<()> {
+        use smooth_compose::glass::{put, span};
+        let y = Self::offset(edge, scale, self.to);
+        // A tall toast can extend above the resting row, so fade it out too.
+        if self.time < Duration::from_millis(1) {
+            put(v, h!("Offset.Y"), y)?;
+            return put(v, h!("Opacity"), self.to);
+        }
+        let c = v.Compositor()?;
+        let linear = c.CreateLinearEasingFunction()?;
+        for (name, end) in [(h!("Offset.Y"), y), (h!("Opacity"), self.to)] {
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            // No initial key. A reversal picks up the live value in Composition.
+            a.InsertKeyFrameWithEasingFunction(1.0, end, &linear)?;
+            a.SetDuration(span(self.time))?;
+            v.StartAnimation(name, &a)?;
+        }
+        Ok(())
+    }
 }
 
 pub struct Overlay {
@@ -151,7 +227,7 @@ pub struct Overlay {
     strip: Option<Strip>,
     pub bar: Vec<(Island, Surface)>,
     /// What takes each of them over the edge and back.
-    carriers: Vec<(Island, Carrier)>,
+    carriers: Vec<(Island, Carrier, Option<Slide>)>,
     pop: Option<Surface>,
     sheet: Option<Surface>,
     menu: Option<Surface>,
@@ -186,7 +262,7 @@ impl Overlay {
         })
     }
     fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize) -> Result<Overlay> {
-        let pixels = crate::replacement::strip(m, 1.0, st.cfg.bar.fit_taskbar);
+        let pixels = crate::replacement::strip(m, 1.0, fit_taskbar(&st.cfg.bar));
         let (scale, fitted) = layout::fit_scale(m.scale * st.cfg.general.size.factor(), pixels);
         let c = &gfx.compositor;
         // Not the topmost layer: live pictures of windows go above it.
@@ -367,7 +443,7 @@ impl Overlay {
                     s.update(&cx, &what, *r, dirty, spring)?;
                     if opens || held {
                         // Panels lie above the other islands.
-                        if let Some((_, c)) = self.carriers.iter().find(|c| c.0 == *i) {
+                        if let Some((_, c, _)) = self.carriers.iter().find(|c| c.0 == *i) {
                             self.bars.Children()?.Remove(&c.visual)?;
                             self.bars.Children()?.InsertAtTop(&c.visual)?;
                         }
@@ -382,12 +458,18 @@ impl Overlay {
                     let c = Carrier::new(&self.gfx, &s.glass)?;
                     self.bars.Children()?.InsertAtTop(&c.visual)?;
                     if first || !self.side.shows(*i) {
-                        c.stow()?;
+                        if st.cfg.bar.hide == Hide::Never {
+                            c.stow()?;
+                        } else {
+                            // Seed an unanimated visual before the first reveal, which
+                            // may be in the same compositor commit as its creation.
+                            Slide::set(&c.visual, st.cfg.bar.edge, self.scale, 0.0)?;
+                        }
                         s.glass.show()?;
                     } else {
                         s.glass.pop_in(px(*r, self.scale).center_point(), motion.popover())?;
                     }
-                    self.carriers.push((*i, c));
+                    self.carriers.push((*i, c, None));
                     self.bar.push((*i, s));
                 }
             }
@@ -399,7 +481,8 @@ impl Overlay {
         }
 
         if first {
-            self.carry(st, motion, None, |i| self.side.shows(i).then_some(true));
+            let side = self.side;
+            self.carry(st, motion, None, |i| side.shows(i).then_some(true));
         }
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
 
@@ -551,33 +634,25 @@ impl Overlay {
     fn mask(&mut self, st: &State) {
         let k = self.scale;
         let mut v: Vec<_> = vec![];
-        if self.side != Side::Here && !self.kept_off {
+        if self.side.takes_edge(st.cfg.bar.hide, self.kept_off) {
             // A thread at the edge brings the bar back.
             let strip = (2.0 * k).round().max(2.0) as i32;
             let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h - strip } else { 0 };
             v.push((0, y, self.m.w, y + strip, 0));
         }
-        let resting: Vec<Rect> = self.bar.iter().filter(|b| self.side.shows(b.0) && matches!(b.1.what, What::Island(_))).map(|b| b.1.rect).collect();
-        for r in resting {
-            let r = px(self.to_the_edge(st, r), k);
-            v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
-        }
         for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu].into_iter().flatten()) {
+            if matches!(s.what, What::Island(_)) {
+                if let Some(extra) = to_the_edge(&st.cfg.bar, self.ctx.h, s.rect) {
+                    let r = px(extra, k);
+                    v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
+                }
+            }
             let r = px(s.rect, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(&s.what, s.rect.h) * k) as i32));
         }
         if v != self.region {
             win::region(self.input, &v);
             self.region = v;
-        }
-    }
-
-    /// The part between the middle of an island and the edge of the screen. It belongs to the island
-    /// too: the edge is easy to hit, and the pointer is there when it has called the bar.
-    fn to_the_edge(&self, st: &State, r: Rect) -> Rect {
-        match st.cfg.bar.edge {
-            Edge::Bottom => rect(r.x, r.cy(), r.w, self.ctx.h - r.cy()),
-            Edge::Top => rect(r.x, 0.0, r.w, r.cy()),
         }
     }
 
@@ -628,7 +703,12 @@ impl Overlay {
             .flat_map(|resting| self.bar.iter().filter(move |(kind, surface)| self.side.shows(*kind) && matches!(surface.what, What::Island(_)) == resting).map(|(kind, _)| Slot::Bar(*kind)));
         [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().chain(groups).find_map(|s| {
             let f = self.surface(s)?;
-            let below = || matches!(f.what, What::Island(_)).then(|| self.to_the_edge(st, f.rect)).filter(|e| e.contains(x, y)).map(|_| (x - f.rect.x, f.rect.h / 2.0));
+            let below = || {
+                if !matches!(f.what, What::Island(_)) {
+                    return None;
+                }
+                to_the_edge(&st.cfg.bar, self.ctx.h, f.rect)?.contains(x, y).then_some((x - f.rect.x, f.rect.h / 2.0))
+            };
             let (lx, ly) = f.local(x, y).or_else(below)?;
             // The visual has rounded padding. Vertically project that padding
             // onto the button row as well, so the bottom few pixels never go dead.
@@ -678,9 +758,28 @@ impl Overlay {
         self.bar.iter().any(|b| self.side.shows(b.0) && b.1.page.has_wave())
     }
 
-    /// Send islands over the edge (`false`) or bring them back (`true`), in a wave that starts at
-    /// `from`, a place along the bar, or ends there. Returns how long the last one is on its way.
-    fn carry(&self, st: &State, motion: Motion, from: Option<f32>, which: impl Fn(Island) -> Option<bool>) -> Duration {
+    /// Auto-hide moves the whole row together. Keep separate progress for islands
+    /// that can remain visible (the pill) or arrive mid-transition.
+    fn carry(&mut self, st: &State, motion: Motion, from: Option<f32>, which: impl Fn(Island) -> Option<bool>) -> Duration {
+        if st.cfg.bar.hide != Hide::Never {
+            let now = Instant::now();
+            let mut longest = Duration::ZERO;
+            let full = motion.popover();
+            for (i, c, previous) in &mut self.carriers {
+                let Some(on) = which(*i) else { continue };
+                let mut slide = Slide::new(*previous, now, on, full);
+                if slide.play(&c.visual, st.cfg.bar.edge, self.scale).is_err() {
+                    // A failed animation must not leave an invisible row of buttons.
+                    let _ = Slide::set(&c.visual, st.cfg.bar.edge, self.scale, slide.to);
+                    slide.time = Duration::ZERO;
+                }
+                longest = longest.max(slide.time);
+                *previous = Some(slide);
+            }
+            return longest;
+        }
+
+        // For the fixed bar the launch wave starts where the pointer is.
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let x = from.unwrap_or(self.ctx.w / 2.0);
         let dy = if st.cfg.bar.edge == Edge::Bottom { 54.0 } else { -54.0 } * self.scale;
@@ -726,7 +825,7 @@ impl Overlay {
         if side == Side::Gone {
             // Gone from the screen altogether, so the system can hand it to the video or the game.
             self.hide_at = Some(Instant::now() + time + Duration::from_millis(60));
-            if !self.kept_off {
+            if side.takes_edge(st.cfg.bar.hide, self.kept_off) {
                 win::raise(self.input);
             }
         } else if was == Side::Gone {
@@ -749,7 +848,7 @@ impl Overlay {
     /// The pointer touches the edge where the bar is hidden: answer at once.
     pub fn touched(&mut self, st: &State, motion: Motion, x: f32) {
         let time = motion.bloom();
-        if time.is_zero() || self.side == Side::Here {
+        if st.cfg.bar.hide != Hide::Never || time.is_zero() || self.side == Side::Here {
             return;
         }
         if self.side == Side::Gone {
@@ -879,7 +978,7 @@ impl Overlay {
         if self.side != Side::Gone {
             win::raise(self.show);
             win::raise(self.input);
-        } else if !self.kept_off {
+        } else if !self.kept_off && !self.region.is_empty() {
             win::raise(self.input);
         }
     }
@@ -899,6 +998,79 @@ impl Drop for Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auto_hide_preserves_the_full_row_and_passes_through_the_edge() {
+        for edge in Edge::ALL {
+            let r = rect(110.0, if *edge == Edge::Bottom { 750.0 } else { 8.0 }, 170.0, views::bar::H);
+            let fixed = Bar { edge: *edge, hide: Hide::Never, fit_taskbar: true, ..Default::default() };
+            assert!(fit_taskbar(&fixed));
+            assert!(to_the_edge(&fixed, 800.0, r).is_some());
+            assert!(Side::Gone.takes_edge(fixed.hide, false));
+            assert!(!Side::Gone.takes_edge(fixed.hide, true));
+            for hide in [Hide::Covered, Hide::Always] {
+                let bar = Bar { hide, ..fixed.clone() };
+                let (scale, strip) = layout::fit_scale(1.5, fit_taskbar(&bar).then_some(32.0));
+                assert_eq!((scale, strip), (1.5, None));
+                assert!(to_the_edge(&bar, 800.0, r).is_none());
+                for side in [Side::Here, Side::Pill, Side::Panel, Side::Gone] {
+                    assert!(!side.takes_edge(hide, false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slide_is_linear_on_either_edge_at_fractional_dpi() {
+        let start = Instant::now();
+        let full = Motion::default().popover();
+        let hide = Slide::new(None, start, false, full);
+        let show = Slide::new(Some(hide), start + hide.time, true, full);
+        for k in [1.0, 1.25, 1.5, 2.0] {
+            let distance = ((views::bar::H + layout::MARGIN) * k).ceil();
+            assert_eq!(Slide::offset(Edge::Top, k, hide.to), -distance);
+            assert_eq!(Slide::offset(Edge::Bottom, k, hide.to), distance);
+            assert_eq!(Slide::offset(Edge::Bottom, k, show.to), 0.0);
+        }
+        for i in 0..=16 {
+            let t = full * i / 16;
+            let f = i as f32 / 16.0;
+            assert!((hide.exposure(hide.start + t) - (1.0 - f)).abs() < 1e-5);
+            assert!((show.exposure(show.start + t) - f).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn fast_reversals_keep_position_and_slide_speed() {
+        let start = Instant::now();
+        let time = Duration::from_millis(500);
+        let leaving = Slide::new(None, start, false, time);
+        let turn = start + time / 2;
+        let coming = Slide::new(Some(leaving), turn, true, time);
+        assert_eq!(coming.exposure(turn), leaving.exposure(turn));
+        assert_eq!(coming.time, time / 2);
+        let again = turn + time / 4;
+        let leaving = Slide::new(Some(coming), again, false, time);
+        assert_eq!(leaving.exposure(again), coming.exposure(again));
+        assert_eq!(leaving.time, time * 3 / 4);
+        assert_eq!(leaving.exposure(again + leaving.time), 0.0);
+        let immediate = Slide::new(Some(Slide::new(None, start, false, time)), start, true, time);
+        assert_eq!(immediate.time, Duration::ZERO);
+        assert_eq!(immediate.exposure(start), 1.0);
+    }
+
+    #[test]
+    fn reduced_motion_also_stops_a_slide_in_progress() {
+        let start = Instant::now();
+        let full = Motion::default().popover();
+        let reduced = Motion { reduced: true, ..Default::default() };
+        let hide = Slide::new(None, start, false, full);
+        let now = start + full / 2;
+        let show = Slide::new(Some(hide), now, true, reduced.popover());
+        assert_eq!(show.time, Duration::ZERO);
+        assert_eq!(show.exposure(now), 1.0);
+        assert_eq!(Slide::new(Some(show), now, false, reduced.popover()).exposure(now), 0.0);
+    }
+
     #[test]
     fn floating_panels_leave_their_islands_in_place() {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };

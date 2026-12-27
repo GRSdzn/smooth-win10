@@ -51,6 +51,18 @@ impl<'a, 'p> Flow<'_, 'a, 'p> {
     fn icon(&mut self, glyph: char, size: f32, col: Color) {
         self.add(size + 2.0, |ui, r| ui.p.icon(glyph, r, size, col));
     }
+    /// Measure and draw the same cell. Adjacent buttons share the space between their icons.
+    fn status_button(&mut self, pad: (f32, f32), label: &str, act: Act, draw: impl FnOnce(&mut Self)) -> Option<&mut Spot> {
+        let start = self.x;
+        self.gap(pad.0);
+        draw(self);
+        self.gap(pad.1);
+        let inset = ((self.h - 24.0) / 2.0).clamp(0.0, 4.0);
+        let r = rect(start, inset, self.x - start, self.h - 2.0 * inset);
+        let spot = self.ui.as_deref_mut()?.spot(r, label, (r.w.min(r.h) / 2.0).min(16.0), act);
+        spot.alt = Act::Open(What::Menu(Menu::Bar));
+        Some(spot)
+    }
 }
 
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
@@ -71,11 +83,15 @@ pub fn draw(ui: &mut Ui, i: Island) {
     if let Some(whole) = whole(st, i) {
         let a = ui.p.area();
         let s = ui.spot(a, &whole.0, a.h / 2.0, whole.1);
-        s.alt = Act::Open(What::Menu(Menu::Bar));
-        s.detail = detail(st, i);
-        s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
-        // Without words on it, it says them when pointed at.
-        s.tip = (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone());
+        if matches!(s.act, Act::Toggle(What::Quick(Quick::Volume))) {
+            speaker(s, &st.sound, &percent(st.sound.volume));
+        } else {
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+            s.detail = detail(st, i);
+            s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
+            // Without words on it, it says them when pointed at.
+            s.tip = (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone());
+        }
     }
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
 }
@@ -121,6 +137,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                 [a] => (format!("{}: {}", a.title, doing(a.phase)), Act::Agent(a.id.clone())),
                 _ => ("T3 Code".into(), st.t3().map_or(Act::Toggle(What::Home), |a| Act::App(a.id.clone()))),
             },
+            Pill::Volume => (tr("Volume").into(), Act::Toggle(What::Quick(Quick::Volume))),
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
@@ -210,10 +227,26 @@ pub fn net_glyph(st: &State) -> char {
         g::ETHERNET
     }
 }
+fn volume_detail(sound: &smooth_platform::audio::Sound, level: &str) -> String {
+    if sound.device.is_empty() {
+        tr("No output").into()
+    } else if sound.muted {
+        format!("{} · {level}", tr("Muted"))
+    } else {
+        level.into()
+    }
+}
+
+fn speaker(spot: &mut Spot, sound: &smooth_platform::audio::Sound, level: &str) {
+    spot.alt = Act::Open(What::Quick(Quick::Sound));
+    spot.detail = volume_detail(sound, level);
+    spot.tip = Some(format!("{} · {}", spot.label, spot.detail));
+}
+
 pub fn volume_glyph(st: &State) -> char {
     let s = &st.sound;
-    match (s.volume * 100.0) as u32 {
-        _ if s.muted => g::MUTE,
+    match (s.volume * 100.0).round() as u32 {
+        _ if s.muted || s.device.is_empty() => g::MUTE,
         0 => g::VOLUME[0],
         1..=33 => g::VOLUME[1],
         34..=66 => g::VOLUME[2],
@@ -265,37 +298,28 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Status => {
             let pad = ((f.h - 14.0) * 0.5 - 9.0).max(0.0);
             f.gap(pad);
-            let chunk = |f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
-                let from = f.x;
-                // The clickable area goes under what is drawn, so reserve it first.
-                f.gap(9.0);
-                draw(f);
-                f.gap(9.0);
-                let r = rect(from, 4.0, f.x - from, f.h - 8.0);
-                if let Some(ui) = &mut f.ui {
-                    let s = ui.spot(r, label, 16.0, act);
-                    s.alt = Act::Open(What::Menu(Menu::Bar));
-                    s.detail = detail;
-                }
-            };
+            // The network, volume and battery used to form one cell with 8 DIP gaps.
+            let (outer, inner) = (9.0, 4.0);
             let narrow = ctx.w < 870.0;
             let tiny = ctx.w < 600.0;
             if let Some(w) = st.weather.as_ref().filter(|_| !narrow) {
-                chunk(f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
+                let temp = degrees(st, w.temp);
+                if let Some(s) = f.status_button((outer, outer), tr("Weather"), Act::Toggle(What::Weather), |f| {
                     f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
                     f.gap(5.0);
-                    f.text(&degrees(st, w.temp), 13.0, 600, c.text);
-                });
+                    f.text(&temp, 13.0, 600, c.text);
+                }) {
+                    s.detail = temp;
+                }
             }
             f.add(28.0, |ui, r| {
                 let label = if crate::replacement::active() { tr("Restore the Windows taskbar and open its tray") } else { tr("Show hidden icons") };
                 ui.p.icon(g::UP, r, 12.0, c.text);
-                let spot = ui.spot(r.center(28.0, 30.0), label, 10.0, Act::Win10Tray);
+                let spot = ui.spot(r.center(28.0, r.h.min(30.0)), label, 10.0, Act::Win10Tray);
                 spot.tip = Some(label.into());
                 spot.alt = Act::Open(What::Menu(Menu::Bar));
             });
-            let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
-            chunk(f, tr("Quick settings"), now, Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
+            if let Some(s) = f.status_button((outer, inner), tr("Quick settings"), Act::Toggle(What::Quick(Quick::Main)), |f| {
                 if !tiny && !st.in_use.microphone.is_empty() {
                     f.icon(g::MIC, 13.0, c.warn);
                     f.gap(7.0);
@@ -319,14 +343,24 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 } else {
                     f.icon(net_glyph(st), 16.0, if st.net.online { c.text } else { c.dim });
                 }
-                f.gap(8.0);
-                f.icon(volume_glyph(st), 16.0, if st.sound.muted { c.dim } else { c.text });
+            }) {
+                s.detail = if st.net.name.is_empty() { tr("Not connected").into() } else { st.net.name.clone() };
+                s.tip = Some(format!("{} · {}", s.label, s.detail));
+            }
+            let battery = st.battery.as_ref().filter(|_| !tiny);
+            let level = if st.sound.device.is_empty() { "—".into() } else { percent(st.sound.volume) };
+            let right = if battery.is_some() { inner } else { outer };
+            if let Some(s) = f.status_button((inner, right), tr("Volume"), Act::Toggle(What::Quick(Quick::Volume)), |f| {
+                f.icon(volume_glyph(st), 16.0, if st.sound.muted || st.sound.device.is_empty() { c.dim } else { c.text });
                 if !narrow && st.cfg.bar.show_volume {
                     f.gap(4.0);
-                    f.sized(&percent(if st.sound.muted { 0.0 } else { st.sound.volume }), "100%", 12.5, 400, c.dim);
+                    f.sized(&level, "100%", 12.5, 400, c.dim);
                 }
-                if let Some(b) = st.battery.as_ref().filter(|_| !tiny) {
-                    f.gap(8.0);
+            }) {
+                speaker(s, &st.sound, &level);
+            }
+            if let Some(b) = battery {
+                if let Some(s) = f.status_button((inner, outer), tr("Power"), Act::Toggle(What::Quick(Quick::Power)), |f| {
                     if b.plugged {
                         f.icon(battery_glyph(b), 20.0, c.text);
                     } else {
@@ -346,8 +380,11 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                         f.gap(4.0);
                         f.sized(&format!("{}%", b.percent), "88%", 12.5, 400, c.dim);
                     }
+                }) {
+                    s.detail = format!("{}%", b.percent);
+                    s.tip = Some(format!("{} · {}", s.label, s.detail));
                 }
-            });
+            }
             if st.cfg.bar.show_language && !narrow && !st.input_language.1.is_empty() {
                 f.add(40.0, |ui, r| {
                     let name = &st.input_language.1;
@@ -358,14 +395,15 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 });
             }
             f.add(7.0, |ui, r| ui.p.fill(r.center(1.0, 16.0), 0.5, c.line));
-            let now = smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
-            chunk(f, tr("Home"), now, Act::Toggle(What::Home), &mut |f| {
+            if let Some(s) = f.status_button((outer, outer), tr("Home"), Act::Toggle(What::Home), |f| {
                 if !narrow && st.cfg.bar.show_date {
                     f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
                     f.gap(9.0);
                 }
                 f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
-            });
+            }) {
+                s.detail = smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
+            }
             f.gap(pad);
             return;
         }
@@ -801,14 +839,19 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(18.0);
         }
         Pill::Volume => {
-            let v = if st.sound.muted { 0.0 } else { st.sound.volume };
+            let v = st.sound.volume;
             f.gap(16.0);
             f.icon(volume_glyph(st), 16.0, c.text);
             f.gap(12.0);
+            if st.sound.device.is_empty() {
+                f.text(tr("No output"), 13.0, 600, c.dim);
+                f.gap(16.0);
+                return;
+            }
             f.add(130.0, |ui, r| {
                 let b = rect(r.x, r.cy() - 3.0, r.w, 6.0);
                 ui.p.fill(b, 3.0, c.track);
-                ui.p.fill(rect(b.x, b.y, (b.w * v).max(if v > 0.0 { 6.0 } else { 0.0 }), b.h), 3.0, c.accent);
+                ui.p.fill(rect(b.x, b.y, (b.w * v).max(if v > 0.0 { 6.0 } else { 0.0 }), b.h), 3.0, if st.sound.muted { c.dim } else { c.accent });
             });
             f.gap(12.0);
             f.sized(&percent(v), "100%", 13.0, 600, c.text);
@@ -868,6 +911,32 @@ pub fn code(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn speaker_distinguishes_mute_from_zero_and_no_output() {
+        let mut sound = smooth_platform::audio::Sound { device: "a".into(), volume: 0.67, muted: true, ..Default::default() };
+        let level = super::percent(sound.volume);
+        let detail = super::volume_detail(&sound, &level);
+        assert!(detail.contains("67%"));
+        assert_ne!(detail, level);
+        sound.muted = false;
+        assert_eq!(super::volume_detail(&sound, &level), "67%");
+        sound.volume = 0.0;
+        assert_eq!(super::volume_detail(&sound, &super::percent(sound.volume)), "0%");
+        sound.device.clear();
+        assert!(!super::volume_detail(&sound, &level).contains('%'));
+    }
+
+    #[test]
+    fn temporary_volume_indicator_opens_the_volume_panel() {
+        use super::*;
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+        let (label, action) = whole(&st, Island::Pill).unwrap();
+        assert!(!label.is_empty());
+        assert!(matches!(action, Act::Toggle(What::Quick(Quick::Volume))));
+    }
+
     #[test]
     fn two_line_captions_keep_both_outer_margins() {
         for h in [28.0, 32.0, 36.0, 42.0] {

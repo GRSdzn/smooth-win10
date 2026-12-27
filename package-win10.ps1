@@ -46,13 +46,13 @@ try {
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $pair.Value, $pair.Key, [IO.Compression.CompressionLevel]::Optimal)
     }
 } finally { $zip.Dispose() }
-$archiveArgs = @('crates','.gitignore','.gitattributes','Cargo.toml','Cargo.lock','rustfmt.toml','LICENSE','CHANGELOG.md','README.md','README.ru.md','README.pl.md','CONTRIBUTING.md','PORTABLE.md','package-win10.ps1','test-portable.ps1','.github/workflows','docs/images')
+$archiveArgs = @('crates','.gitignore','.gitattributes','Cargo.toml','Cargo.lock','rustfmt.toml','LICENSE','CHANGELOG.md','README.md','README.ru.md','README.pl.md','CONTRIBUTING.md','PORTABLE.md','package-win10.ps1','test-portable.ps1','.github/workflows','docs/images','docs/ROADMAP.ru.md','docs/QA.ru.md')
 git archive --format=zip "--output=$stage\$srcName" "--prefix=$stem/" $head -- $archiveArgs
 if ($LASTEXITCODE) {throw 'Source archive failed'}
 $sources = [IO.Compression.ZipFile]::OpenRead("$stage\$srcName")
 try {
     $paths = @($sources.Entries.FullName)
-    foreach ($required in 'Cargo.toml','Cargo.lock','crates/shell/src/portable.rs','crates/shell/src/main.rs','LICENSE','docs/images/smooth-win10.png','README.ru.md','README.pl.md') {
+    foreach ($required in 'Cargo.toml','Cargo.lock','crates/shell/src/portable.rs','crates/shell/src/main.rs','LICENSE','docs/images/smooth-win10.png','docs/ROADMAP.ru.md','docs/QA.ru.md','README.ru.md','README.pl.md') {
         if ($paths -cnotcontains "$stem/$required") {throw "Source archive missing $required"}
     }
     if ($paths -match '(^|/)(\.data|\.git|out|target)/|\.(exe|pdb|csv|zip)$') {throw 'Unexpected file in source archive'}

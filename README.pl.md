@@ -3,7 +3,7 @@
 <p align="center"><a href="README.md">English</a> &nbsp;·&nbsp; <a href="README.ru.md">Русский</a> &nbsp;·&nbsp; <strong>Polski</strong></p>
 
 <p align="center"><strong>Pływający pasek zadań z widokiem na tapetę pulpitu.</strong><br>
-Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.1.0-alpha &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
+Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.2.0-alpha.1 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
 
 ![Po lewej wykres obciążenia procesora, na środku Start i aplikacje, po prawej wskaźniki i zegar](docs/images/bar-pl.png)
 
@@ -14,8 +14,11 @@ Smooth Win10 to wersja [Smooth autorstwa fursonek](https://github.com/fursonek/s
 <p align="center"><img width="59%" src="docs/images/start-pl.png" alt="Ciemne menu Start z wyszukiwaniem lokalnym, przypiętymi programami i listą aplikacji"> <img width="40%" src="docs/images/quick-pl.png" alt="Jasny panel szybkich ustawień z regulacją jasności i głośności"></p>
 
 - **Start.** Przypnij aplikacje, wybierz od czterech do sześciu kolumn i wyłącz wyniki z internetu. Podczas wyszukiwania menu zmienia rozmiar i pozostaje na środku.
-- **Szybkie ustawienia.** Zmień głośność i jasność lub kliknij zegar, by otworzyć kalendarz. Obszarem powiadomień nadal zarządza Eksplorator Windows.
+- **Głośność.** Kliknij głośnik, aby otworzyć suwak. Przewiń kółkiem, z Shift co 1%. Kliknięcie kółkiem wycisza lub włącza dźwięk. Prawy przycisk otwiera mikser.
+- **Ukrywanie.** W sekcji Pasek wybierz „Gdy przeszkadza” lub „Zawsze”. Zatrzymaj wskaźnik przy krawędzi obszaru roboczego. Windows może zachować miejsce na własny pasek.
 - **Animacje.** Zdecyduj, jak ikony reagują na najechanie kursorem i kliknięcie. Sam pasek pozostaje na miejscu.
+
+<p align="center"><img width="340" src="docs/images/volume-pl.png" alt="Regulacja głośności jednym kliknięciem"></p>
 
 <details>
 <summary><strong>Zobacz ustawienia animacji</strong></summary>
@@ -43,7 +46,7 @@ Przy pierwszym uruchomieniu interfejs jest po rosyjsku. Kliknij pasek prawym prz
 
 ## Tymczasowe zastąpienie paska Windows
 
-Umieść oba paski u dołu głównego ekranu i wyłącz automatyczne ukrywanie. Wybierz **Ustawienia → Ogólne → Windows → Zastąp**. Poniższe skróty działają do końca sesji.
+Umieść oba paski u dołu głównego ekranu i wyłącz automatyczne ukrywanie w Windows. Smooth ma własne ustawienie. Wybierz **Ustawienia → Ogólne → Windows → Zastąp**. Poniższe skróty działają do końca sesji.
 
 | Skrót | Działanie |
 | --- | --- |
@@ -60,6 +63,6 @@ Aplikację sprawdzono w Windows 10 Pro 21H2 x64, kompilacja 19044, w rozdzielczo
 
 ## Autorzy i licencja
 
-To niezależny fork [Smooth v0.5.0](https://github.com/fursonek/smooth/tree/v0.5.0). Autorami oryginału są **fursonek i pozostali współtwórcy Smooth**. Zmiany dla Windows 10 z 26 grudnia 2026 r. udostępniono na licencji [GPL-3.0-only](LICENSE), bez gwarancji. Biblioteki `compose`, `motion` i `shapes` zachowują licencje MIT lub Apache-2.0 do wyboru.
+To niezależny fork [Smooth v0.5.0](https://github.com/fursonek/smooth/tree/v0.5.0). Autorami oryginału są **fursonek i pozostali współtwórcy Smooth**. Zmiany dla Windows 10 z 27 grudnia 2026 r. udostępniono na licencji [GPL-3.0-only](LICENSE), bez gwarancji. Biblioteki `compose`, `motion` i `shapes` zachowują licencje MIT lub Apache-2.0 do wyboru.
 
 Dane pogodowe dostarcza [Open-Meteo](https://open-meteo.com/) na licencji [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Windows jest znakiem towarowym firmy Microsoft. Projekt nie jest powiązany z firmą Microsoft.

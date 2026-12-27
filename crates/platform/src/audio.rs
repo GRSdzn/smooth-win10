@@ -2,9 +2,13 @@
 #![allow(non_snake_case)] // for `IPolicyConfig`, whose names are not ours
 use crate::util::{process_path, take};
 use crate::Post;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32,
+    Ordering::{AcqRel, Relaxed},
+};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -35,18 +39,53 @@ pub struct Sound {
     pub devices: Vec<Device>,
     pub sessions: Vec<Session>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     Refresh,
-    Volume(f32),
+    /// Reconcile the slider after release, even when the last write was
+    /// rejected and the actual value has not changed since the previous post.
+    Confirm,
+    /// The first argument of each volume or mute command identifies the output
+    /// shown when the gesture started. A queued command must never follow a switch.
+    Volume(String, f32),
     /// Change by hundredths.
-    Step(i32),
-    ToggleMute,
+    Step(String, i32),
+    Mute(String, bool),
     Device(String),
-    Session(String, f32),
-    SessionMute(String, bool),
-    /// Keep the per-app list fresh; only while someone is looking at it.
+    Session(String, String, f32),
+    SessionMute(String, String, bool),
+    /// Keep the per-app list fresh only while someone is looking at it.
     Watch(bool),
+}
+
+impl Cmd {
+    fn targets(&self, current: &str) -> bool {
+        match self {
+            Self::Volume(id, _) | Self::Step(id, _) | Self::Mute(id, _) | Self::Session(id, ..) | Self::SessionMute(id, ..) => !id.is_empty() && id == current,
+            _ => false,
+        }
+    }
+
+    /// Keep device switches and changes of direction ordered. Opposite steps
+    /// cannot cancel in the queue, for example 99% + 5% - 5% ends at 95%.
+    fn merge(&mut self, newer: Cmd) -> Option<Cmd> {
+        match (&mut *self, &newer) {
+            (_, Self::Refresh) => {}
+            (Self::Refresh, _) => *self = newer,
+            (Self::Volume(a, _), Self::Volume(b, _)) | (Self::Mute(a, _), Self::Mute(b, _)) if a == b => *self = newer,
+            (Self::Session(a, x, _), Self::Session(b, y, _)) | (Self::SessionMute(a, x, _), Self::SessionMute(b, y, _)) if a == b && x == y => *self = newer,
+            (Self::Step(a, n), Self::Step(b, m)) if a == b && n.signum() == m.signum() => *n = n.saturating_add(*m),
+            _ => return Some(newer),
+        }
+        None
+    }
+}
+
+fn stepped(current: f32, delta: i32) -> Option<f32> {
+    if !(0.0..=1.0).contains(&current) || delta == 0 {
+        return None;
+    }
+    Some(((current * 100.0).round() + delta as f32).clamp(0.0, 100.0) / 100.0)
 }
 
 #[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
@@ -65,8 +104,19 @@ unsafe trait IPolicyConfig: IUnknown {
 }
 const POLICY: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 
+const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: DEVPKEY_Device_FriendlyName.fmtid, pid: DEVPKEY_Device_FriendlyName.pid };
+
 #[implement(IAudioEndpointVolumeCallback, IMMNotificationClient)]
-struct Listener(Sender<Cmd>);
+struct Listener(Sender<Cmd>, Arc<AtomicBool>);
+impl Listener {
+    fn invalidate_devices(&self) {
+        // Refresh messages may merge with slider events. Keep the invalidation
+        // separate so a pending volume command can never consume it.
+        if !self.1.swap(true, AcqRel) {
+            let _ = self.0.send(Cmd::Refresh);
+        }
+    }
+}
 impl IAudioEndpointVolumeCallback_Impl for Listener_Impl {
     fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
         let _ = self.0.send(Cmd::Refresh);
@@ -75,20 +125,27 @@ impl IAudioEndpointVolumeCallback_Impl for Listener_Impl {
 }
 impl IMMNotificationClient_Impl for Listener_Impl {
     fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
-        let _ = self.0.send(Cmd::Refresh);
+        self.invalidate_devices();
         Ok(())
     }
     fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        self.invalidate_devices();
         Ok(())
     }
     fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        self.invalidate_devices();
         Ok(())
     }
-    fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
-        let _ = self.0.send(Cmd::Refresh);
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
+        if flow == eRender && role == eMultimedia {
+            let _ = self.0.send(Cmd::Refresh);
+        }
         Ok(())
     }
-    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, key: &PROPERTYKEY) -> Result<()> {
+        if *key == FRIENDLY_NAME || *key == PKEY_AudioEndpoint_FormFactor {
+            self.invalidate_devices();
+        }
         Ok(())
     }
 }
@@ -101,154 +158,264 @@ fn devices(e: &IMMDeviceEnumerator) -> Result<Vec<Device>> {
         let c = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
         let mut out = vec![];
         for i in 0..c.GetCount()? {
-            let d = c.Item(i)?;
-            let p = d.OpenPropertyStore(STGM_READ)?;
-            let key = PROPERTYKEY { fmtid: DEVPKEY_Device_FriendlyName.fmtid, pid: DEVPKEY_Device_FriendlyName.pid };
-            let form = p.GetValue(&PKEY_AudioEndpoint_FormFactor).ok().and_then(|v| u32::try_from(&v).ok()).unwrap_or(1);
-            out.push(Device { id: take(d.GetId()?), name: p.GetValue(&key)?.to_string(), headphones: matches!(form as i32, 3 | 5) });
+            let Ok(d) = c.Item(i) else { continue };
+            let (Ok(id), Ok(p)) = (d.GetId().map(take), d.OpenPropertyStore(STGM_READ)) else { continue };
+            let Ok(name) = p.GetValue(&FRIENDLY_NAME) else { continue };
+            if !id.is_empty() {
+                let form = p.GetValue(&PKEY_AudioEndpoint_FormFactor).ok().and_then(|v| u32::try_from(&v).ok());
+                out.push(Device { id, name: name.to_string(), headphones: matches!(form, Some(3 | 5)) });
+            }
         }
         Ok(out)
     }
 }
 
-type Control = (IAudioSessionControl2, ISimpleAudioVolume, String);
-fn controls(d: &IMMDevice) -> Result<Vec<Control>> {
+fn switch(e: &IMMDeviceEnumerator, outputs: &[Device], target: &str) -> Result<()> {
+    if target.is_empty() || target.contains('\0') || !outputs.iter().any(|d| d.id == target) {
+        return Ok(());
+    }
+    unsafe {
+        let wide = HSTRING::from(target);
+        let id = PCWSTR(wide.as_ptr());
+        // The output may have disappeared between drawing the list and the click.
+        if e.GetDevice(id)?.GetState()? == DEVICE_STATE_ACTIVE {
+            let policy: IPolicyConfig = CoCreateInstance(&POLICY, None, CLSCTX_ALL)?;
+            for role in [eMultimedia, eConsole] {
+                policy.SetDefaultEndpoint(id, role).ok()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+type Control = (ISimpleAudioVolume, String);
+
+/// The first valid session supplies the displayed level, and the same set of
+/// live controls is used for group writes until the next mixer refresh.
+fn mixer(d: &IMMDevice) -> Result<(Vec<Control>, Vec<Session>)> {
     unsafe {
         let m: IAudioSessionManager2 = d.Activate(CLSCTX_ALL, None)?;
         let l = m.GetSessionEnumerator()?;
-        let mut out = vec![];
+        let mut controls = vec![];
+        let mut sessions: Vec<Session> = vec![];
         for i in 0..l.GetCount()? {
-            let c: IAudioSessionControl2 = l.GetSession(i)?.cast()?;
-            if c.GetState()? == AudioSessionStateExpired {
+            // An application can exit during enumeration. Keep its neighbours.
+            let Ok(c) = l.GetSession(i).and_then(|c| c.cast::<IAudioSessionControl2>()) else { continue };
+            let Ok(state) = c.GetState() else { continue };
+            if state == AudioSessionStateExpired {
                 continue;
             }
-            let exe = if c.IsSystemSoundsSession().0 == 0 { String::new() } else { c.GetProcessId().ok().and_then(process_path).unwrap_or_default() };
-            if exe.is_empty() && c.IsSystemSoundsSession().0 != 0 {
-                continue;
+            let exe = match c.IsSystemSoundsSession().0 {
+                0 => String::new(),
+                1 => {
+                    let Some(path) = c.GetProcessId().ok().and_then(process_path).filter(|p| !p.is_empty()) else { continue };
+                    path
+                }
+                _ => continue,
+            };
+            let Ok(v) = c.cast::<ISimpleAudioVolume>() else { continue };
+            if let Some(other) = sessions.iter_mut().find(|o| o.exe == exe) {
+                other.playing |= state == AudioSessionStateActive;
+            } else {
+                let (Ok(volume), Ok(muted)) = (v.GetMasterVolume(), v.GetMute()) else { continue };
+                if !(0.0..=1.0).contains(&volume) {
+                    continue;
+                }
+                sessions.push(Session { exe: exe.clone(), volume, muted: muted.as_bool(), playing: state == AudioSessionStateActive });
             }
-            let v = c.cast()?;
-            out.push((c, v, exe));
+            controls.push((v, exe));
         }
-        Ok(out)
+        sessions.sort_by_cached_key(|s| (s.exe.is_empty(), !s.playing, s.exe.to_lowercase()));
+        Ok((controls, sessions))
     }
-}
-fn sessions(d: &IMMDevice) -> Vec<Session> {
-    let mut out: Vec<Session> = vec![];
-    for (c, v, exe) in controls(d).unwrap_or_default() {
-        unsafe {
-            let s = Session { exe, volume: v.GetMasterVolume().unwrap_or(1.0), muted: v.GetMute().is_ok_and(|m| m.as_bool()), playing: c.GetState().is_ok_and(|s| s == AudioSessionStateActive) };
-            match out.iter_mut().find(|o| o.exe == s.exe) {
-                Some(o) => o.playing |= s.playing,
-                None => out.push(s),
-            }
-        }
-    }
-    out.sort_by_key(|s| (s.exe.is_empty(), !s.playing, s.exe.to_lowercase()));
-    out
 }
 
-/// Runs until the sender is dropped.
+struct Endpoint {
+    id: String,
+    device: IMMDevice,
+    volume: IAudioEndpointVolume,
+    callback: IAudioEndpointVolumeCallback,
+    controls: Option<Vec<Control>>,
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.volume.UnregisterControlChangeNotify(&self.callback);
+        }
+    }
+}
+
+impl Endpoint {
+    /// Resolve the multimedia default before each queued operation. Writes use
+    /// that exact COM object, even if Windows switches again during the call.
+    fn current<'a>(e: &IMMDeviceEnumerator, callback: &IAudioEndpointVolumeCallback, open: &'a mut Option<Self>) -> Option<&'a mut Self> {
+        unsafe {
+            let device = e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+            let id = take(device.GetId().ok()?);
+            if id.is_empty() {
+                return None;
+            }
+            if open.as_ref().is_none_or(|o| o.id != id) {
+                let volume = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
+                let _ = volume.RegisterControlChangeNotify(callback);
+                *open = Some(Self { id, device, volume, callback: callback.clone(), controls: None });
+            }
+            open.as_mut()
+        }
+    }
+
+    fn levels(&self) -> Option<(f32, bool)> {
+        unsafe {
+            let volume = self.volume.GetMasterVolumeLevelScalar().ok()?;
+            let muted = self.volume.GetMute().ok()?.as_bool();
+            (0.0..=1.0).contains(&volume).then_some((volume, muted))
+        }
+    }
+
+    fn apply(&mut self, cmd: &Cmd, sessions: &mut [Session]) -> Result<()> {
+        if !cmd.targets(&self.id) {
+            return Ok(());
+        }
+        let context = std::ptr::null();
+        unsafe {
+            match cmd {
+                Cmd::Volume(_, value) if (0.0..=1.0).contains(value) => self.volume.SetMasterVolumeLevelScalar(*value, context)?,
+                Cmd::Step(_, delta) => {
+                    if let Some(value) = stepped(self.volume.GetMasterVolumeLevelScalar()?, *delta) {
+                        self.volume.SetMasterVolumeLevelScalar(value, context)?;
+                    }
+                }
+                Cmd::Mute(_, muted) => self.volume.SetMute(*muted, context)?,
+                Cmd::Session(_, exe, _) | Cmd::SessionMute(_, exe, _) => {
+                    // Controls belong to this endpoint and are retained only while
+                    // the mixer is visible. A drag needs no new process enumeration.
+                    let Some(controls) = &self.controls else { return Ok(()) };
+                    let mut first = None;
+                    for (v, _) in controls.iter().filter(|c| &c.1 == exe) {
+                        match cmd {
+                            Cmd::Session(_, _, value) if (0.0..=1.0).contains(value) => v.SetMasterVolume(*value, context)?,
+                            Cmd::SessionMute(_, _, muted) => v.SetMute(*muted, context)?,
+                            _ => return Ok(()),
+                        }
+                        first.get_or_insert(v);
+                    }
+                    if let (Some(v), Some(session)) = (first, sessions.iter_mut().find(|s| &s.exe == exe)) {
+                        let volume = v.GetMasterVolume()?;
+                        if !(0.0..=1.0).contains(&volume) {
+                            self.controls = None;
+                            return Ok(());
+                        }
+                        session.volume = volume;
+                        session.muted = v.GetMute()?.as_bool();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+const MIXER_INTERVAL: Duration = Duration::from_millis(900);
+
+/// Keep one worker per shell. With the mixer closed, it sleeps until the
+/// next user gesture or Core Audio notification.
 pub fn start(post: Post<Sound>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let own = tx.clone();
     crate::util::thread("sound", move || unsafe {
         let Ok(e) = enumerator() else { return };
-        let on_volume: IAudioEndpointVolumeCallback = Listener(own.clone()).into();
-        let on_device: IMMNotificationClient = Listener(own.clone()).into();
+        let dirty = Arc::new(AtomicBool::new(true));
+        let on_volume: IAudioEndpointVolumeCallback = Listener(own.clone(), dirty.clone()).into();
+        let on_device: IMMNotificationClient = Listener(own, dirty.clone()).into();
         let _ = e.RegisterEndpointNotificationCallback(&on_device);
-        let mut open: Option<(IMMDevice, IAudioEndpointVolume, String)> = None;
-        let mut last = Sound::default();
-        let mut watch = false;
+        let mut open = None;
+        let mut sound = Sound::default();
+        let mut due: Option<Instant> = None;
+        let mut retry_devices = false;
         let mut next = Cmd::Refresh;
-        // Taken from the queue, but not yet its turn.
         let mut kept = None;
         loop {
-            let current = e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok();
-            let id = current.as_ref().and_then(|d| d.GetId().ok()).map(take).unwrap_or_default();
-            if open.as_ref().map_or("", |o| o.2.as_str()) != id {
-                if let Some(o) = open.take() {
-                    let _ = o.1.UnregisterControlChangeNotify(&on_volume);
-                }
-                if let Some(d) = current {
-                    if let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
-                        let _ = v.RegisterControlChangeNotify(&on_volume);
-                        open = Some((d, v, id.clone()));
+            // Always acknowledge a user operation, including rejected stale
+            // gestures and failed writes, to correct an optimistic slider.
+            let mut publish = !matches!(next, Cmd::Refresh);
+            if dirty.swap(false, AcqRel) || retry_devices {
+                match devices(&e) {
+                    Ok(list) => {
+                        publish |= sound.devices != list;
+                        sound.devices = list;
+                        retry_devices = false;
                     }
-                }
-            }
-            if let Some((d, v, _)) = &open {
-                match &next {
-                    Cmd::Volume(x) => {
-                        let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
-                        let _ = v.SetMute(*x <= 0.001, std::ptr::null());
-                    }
-                    Cmd::Step(n) => {
-                        let now = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
-                        let x = ((now * 100.0).round() + *n as f32) / 100.0;
-                        let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
-                        let _ = v.SetMute(x <= 0.001, std::ptr::null());
-                    }
-                    Cmd::ToggleMute => {
-                        let m = v.GetMute().is_ok_and(|m| m.as_bool());
-                        let _ = v.SetMute(!m, std::ptr::null());
-                    }
-                    Cmd::Session(exe, x) => {
-                        for (_, s, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
-                            let _ = s.SetMasterVolume(x.clamp(0.0, 1.0), std::ptr::null());
-                            let _ = s.SetMute(false, std::ptr::null());
-                        }
-                    }
-                    Cmd::SessionMute(exe, m) => {
-                        for (_, s, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
-                            let _ = s.SetMute(*m, std::ptr::null());
-                        }
-                    }
-                    _ => {}
+                    Err(_) => retry_devices = true,
                 }
             }
             match &next {
                 Cmd::Device(id) => {
-                    if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY, None, CLSCTX_ALL) {
-                        let id = HSTRING::from(id);
-                        for role in [eConsole, eMultimedia, eCommunications] {
-                            let _ = p.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role).ok();
-                        }
-                    }
+                    let _ = switch(&e, &sound.devices, id);
                 }
-                Cmd::Watch(w) => watch = *w,
+                Cmd::Watch(watch) => due = watch.then(Instant::now),
+                Cmd::Confirm if due.is_some() => due = Some(Instant::now()),
                 _ => {}
             }
-            let mut now = Sound { device: id, devices: devices(&e).unwrap_or_default(), ..Default::default() };
-            if let Some((d, v, _)) = &open {
-                now.volume = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
-                now.muted = v.GetMute().is_ok_and(|m| m.as_bool());
-                if watch {
-                    now.sessions = sessions(d);
+            // Read after switching, including when a policy call failed. Never
+            // predict a device, volume or mute flag from the requested value.
+            let mut levels = None;
+            if let Some(endpoint) = Endpoint::current(&e, &on_volume, &mut open) {
+                if endpoint.apply(&next, &mut sound.sessions).is_err() {
+                    endpoint.controls = None;
+                }
+                levels = endpoint.levels();
+                if levels.is_none() {
+                    // A device can be reconnected with the same ID but a stale
+                    // interface. Reopen for readback only, never replay a write.
+                    open = None;
+                    levels = Endpoint::current(&e, &on_volume, &mut open).and_then(|o| o.levels());
                 }
             }
-            if now != last {
-                last = now.clone();
-                post(now);
+            if let (Some((volume, muted)), Some(endpoint)) = (levels, &mut open) {
+                publish |= sound.device != endpoint.id || sound.volume != volume || sound.muted != muted;
+                sound.device.clone_from(&endpoint.id);
+                sound.volume = volume;
+                sound.muted = muted;
+                if let Some(deadline) = due {
+                    if endpoint.controls.is_none() || Instant::now() >= deadline {
+                        let (controls, updated) = mixer(&endpoint.device).unwrap_or_default();
+                        publish |= sound.sessions != updated;
+                        sound.sessions = updated;
+                        endpoint.controls = Some(controls);
+                        due = Some(Instant::now() + MIXER_INTERVAL);
+                    }
+                } else {
+                    endpoint.controls = None;
+                    sound.sessions.clear();
+                }
+            } else {
+                publish |= !sound.device.is_empty();
+                open = None;
+                sound.device.clear();
+                sound.sessions.clear();
+                // No valid output. The empty ID disables all writes.
+                sound.volume = 0.0;
+                sound.muted = false;
+                due = due.map(|_| Instant::now() + MIXER_INTERVAL);
+            }
+            if publish {
+                post(sound.clone());
             }
             next = match kept.take() {
                 Some(c) => c,
-                None => match if watch { rx.recv_timeout(Duration::from_millis(900)) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
+                None => match if let Some(at) = due { rx.recv_timeout(at.saturating_duration_since(Instant::now())) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
                     Ok(c) => c,
                     Err(RecvTimeoutError::Timeout) => Cmd::Refresh,
                     Err(_) => break,
                 },
             };
-            // A dragged slider sends many values; only the latest matters.
-            while let Ok(c) = rx.try_recv() {
-                match (&next, &c) {
-                    (_, Cmd::Refresh) => {}
-                    (Cmd::Refresh, _) | (Cmd::Volume(_), Cmd::Volume(_)) => next = c,
-                    (Cmd::Session(a, _), Cmd::Session(b, _)) if a == b => next = c,
-                    (Cmd::Step(a), Cmd::Step(b)) => next = Cmd::Step(a + b),
-                    _ => {
-                        kept = Some(c);
-                        break;
-                    }
+            // Bound queue draining so a sustained burst cannot starve the mixer.
+            for c in rx.try_iter().take(128) {
+                kept = next.merge(c);
+                if kept.is_some() {
+                    break;
                 }
             }
         }
@@ -375,6 +542,89 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn writes_stay_on_the_output_that_received_the_gesture() {
+        for id in ["headset", ""] {
+            for cmd in
+                [Cmd::Volume(id.into(), 0.3), Cmd::Step(id.into(), 2), Cmd::Mute(id.into(), false), Cmd::Session(id.into(), "player".into(), 0.5), Cmd::SessionMute(id.into(), String::new(), true)]
+            {
+                assert!(!cmd.targets("speakers"));
+                assert!(!cmd.targets(""));
+                assert_eq!(cmd.targets("headset"), id == "headset");
+            }
+        }
+        assert!(!Cmd::Device("headset".into()).targets("headset"));
+    }
+
+    #[test]
+    fn release_readback_is_never_discarded_by_callback_coalescing() {
+        let mut drag = Cmd::Volume("headphones".into(), 0.63);
+        assert_eq!(drag.merge(Cmd::Confirm), Some(Cmd::Confirm));
+        let mut confirm = Cmd::Confirm;
+        assert_eq!(confirm.merge(Cmd::Refresh), None);
+        assert_eq!(confirm, Cmd::Confirm);
+        let mut callback = Cmd::Refresh;
+        assert_eq!(callback.merge(Cmd::Confirm), None);
+        assert_eq!(callback, Cmd::Confirm);
+    }
+
+    #[test]
+    fn wheel_uses_real_levels_and_stops_at_both_ends() {
+        assert_eq!(stepped(0.497, 2), Some(0.52));
+        assert_eq!(stepped(0.01, -2), Some(0.0));
+        assert_eq!(stepped(0.99, 2), Some(1.0));
+        assert_eq!(stepped(0.51, 0), None);
+        for invalid in [f32::NAN, f32::INFINITY, -0.1, 1.1] {
+            assert_eq!(stepped(invalid, 2), None);
+        }
+    }
+
+    #[test]
+    fn adjacent_writes_merge_without_reordering_switches_mutes_or_apps() {
+        let mut next = Cmd::Refresh;
+        let drag = |id: &str, value| Cmd::Volume(id.into(), value);
+        assert_eq!(next.merge(drag("a", 0.1)), None);
+        assert_eq!(next.merge(Cmd::Refresh), None);
+        assert_eq!(next.merge(drag("a", 0.3)), None);
+        for barrier in [Cmd::Device("b".into()), drag("b", 0.4), Cmd::Mute("a".into(), true), Cmd::Watch(false)] {
+            assert_eq!(next.merge(barrier.clone()), Some(barrier));
+        }
+        assert_eq!(next, drag("a", 0.3));
+        let app = |id: &str, name: &str, value| Cmd::Session(id.into(), name.into(), value);
+        let mut next = app("a", "music", 0.0);
+        assert_eq!(next.merge(app("a", "music", 0.6)), None);
+        assert!(next.merge(app("a", "chat", 0.2)).is_some());
+        assert!(next.merge(app("b", "music", 0.2)).is_some());
+        assert_eq!(next, app("a", "music", 0.6));
+    }
+
+    #[test]
+    fn wheel_bursts_preserve_changes_of_direction_and_do_not_overflow() {
+        let step = |n| Cmd::Step("a".into(), n);
+        let mut next = step(2);
+        assert_eq!(next.merge(step(2)), None);
+        assert_eq!(next, step(4));
+        assert_eq!(next.merge(step(-2)), Some(step(-2)));
+        assert!(next.merge(Cmd::Step("b".into(), 2)).is_some());
+        assert_eq!(next.merge(step(i32::MAX)), None);
+        assert_eq!(next, step(i32::MAX));
+    }
+
+    #[test]
+    fn topology_changes_survive_a_merged_refresh() {
+        let (tx, rx) = channel();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let listener = Listener(tx, dirty.clone());
+        listener.invalidate_devices();
+        listener.invalidate_devices();
+        let mut next = Cmd::Step("a".into(), 2);
+        assert_eq!(next.merge(rx.try_recv().unwrap()), None);
+        assert!(rx.try_recv().is_err());
+        assert!(dirty.swap(false, AcqRel));
+        listener.invalidate_devices();
+        assert_eq!(rx.try_recv().unwrap(), Cmd::Refresh);
+    }
+
     #[test]
     fn a_tone_lights_up_its_band() {
         for (hz, band) in [(90.0, 0), (250.0, 1), (700.0, 2), (2000.0, 3), (6000.0, 4)] {

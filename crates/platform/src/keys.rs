@@ -2,7 +2,11 @@
 //! rest of the program does, typing stays immediate.
 use crate::Post;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
@@ -31,13 +35,14 @@ pub enum Key {
     Mute,
 }
 
+/// Separate from WIN, which also claims the shell's Win+letter shortcuts.
+pub static START_ONLY: AtomicBool = AtomicBool::new(false);
 pub static WIN: AtomicBool = AtomicBool::new(false);
 pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
 pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while the window switcher is open.
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
-static THREAD: AtomicU32 = AtomicU32::new(0);
 /// When keys for a screenshot were pressed last, in milliseconds since the start of Windows; 0 for never.
 static SNIP: AtomicU64 = AtomicU64::new(0);
 
@@ -186,7 +191,9 @@ impl Machine {
         }
         if on.switching && self.alt {
             self.alt_kept = true;
-            return Verdict { swallow: true, mask: false, key: down.then_some(Key::SwitchKey(vk)) };
+            // A held Delete can otherwise send Close to every later window.
+            let repeat = was && matches!(v, VK_DELETE | VK_RETURN | VK_ESCAPE);
+            return Verdict { swallow: true, mask: false, key: (down && !repeat).then_some(Key::SwitchKey(vk)) };
         }
         if self.win {
             if !self.alt && !self.down[VK_LCONTROL.0 as usize] && !self.down[VK_RCONTROL.0 as usize] {
@@ -219,15 +226,56 @@ thread_local! {
 
 const OURS: usize = 0x534d_4f4f;
 
-fn mask_key() {
+fn mask_key() -> bool {
     const NOTHING: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
-    unsafe {
-        SendInput(&[press(NOTHING, false), press(NOTHING, true)], size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(&[press(NOTHING, false), press(NOTHING, true)], size_of::<INPUT>() as i32) == 2 }
 }
 
 fn press(v: VIRTUAL_KEY, up: bool) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() }, dwExtraInfo: OURS, ..Default::default() } } }
+}
+
+/// An explicit Win tap while Windows Search is open. Never retry a key after
+/// the foreground changes. A failed transfer must leave the other app alone.
+pub fn dismiss_search(h: isize) -> bool {
+    if !crate::wins::windows_search(h) || [VK_LWIN, VK_RWIN, VK_CONTROL, VK_MENU, VK_SHIFT, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0) {
+        return false;
+    }
+    let events = [press(VK_ESCAPE, false), press(VK_ESCAPE, true)];
+    if crate::wins::foreground() != h {
+        return false;
+    }
+    unsafe {
+        match SendInput(&events, size_of::<INPUT>() as i32) {
+            2 => true,
+            1 => {
+                let _ = SendInput(&events[1..], size_of::<INPUT>() as i32);
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Single native shortcuts for explicit shell buttons. Do not mix them
+/// with held modifiers or with an already depressed target key.
+fn system_chord(key: VIRTUAL_KEY) -> bool {
+    if [VK_LWIN, VK_RWIN, VK_CONTROL, VK_SHIFT, VK_MENU, key].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0) {
+        return false;
+    }
+    let input = [press(VK_LWIN, false), press(key, false), press(key, true), press(VK_LWIN, true)];
+    let count = unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
+    if (1..4).contains(&count) {
+        let releases = if count == 2 { &input[2..] } else { &input[3..] };
+        unsafe { SendInput(releases, size_of::<INPUT>() as i32) };
+    }
+    count == 4
+}
+pub fn next_layout() -> bool {
+    system_chord(VK_SPACE)
+}
+pub fn action_centre() -> bool {
+    system_chord(VK_A)
 }
 /// Press Ctrl+V for the user.
 pub fn paste() {
@@ -240,12 +288,94 @@ pub fn busy() -> bool {
     [VK_LWIN, VK_RWIN, VK_SHIFT, VK_CONTROL, VK_MENU, VK_RETURN, VK_V].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
 }
 
+/// Keep only which Windows keys are down and whether a combination was used.
+/// Other keys pass straight through, including Win+Space, +A, +V and +digits.
+#[derive(Default)]
+struct WinTap {
+    held: u8,
+    chord: bool,
+}
+impl WinTap {
+    // A key-up can land on the lock screen or another input desktop.
+    // Reconcile on Win down only. A real auto-repeat keeps its chord.
+    fn resync(&mut self, left_down: bool, right_down: bool) {
+        self.held &= u8::from(left_down) | (u8::from(right_down) << 1);
+    }
+
+    fn step(&mut self, key: VIRTUAL_KEY, down: bool, modified: bool) -> Verdict {
+        let bit = match key {
+            VK_LWIN => 1,
+            VK_RWIN => 2,
+            _ => {
+                self.chord |= self.held != 0 && down;
+                return Verdict::default();
+            }
+        };
+        let mut v = Verdict::default();
+        if down && self.held & bit == 0 {
+            self.chord = self.held != 0 || modified;
+            self.held |= bit;
+        } else if !down && self.held & bit != 0 {
+            self.held &= !bit;
+            if self.held == 0 && !self.chord && !modified {
+                v.key = Some(Key::Win);
+            }
+        }
+        v
+    }
+}
+
+thread_local! { static TAP: RefCell<WinTap> = RefCell::new(WinTap::default()); }
+
+/// A bare Win release would also open the native menu. Windows 10 can
+/// ignore an unassigned virtual key, so finish the press as Win+Ctrl.
+/// Never touch a chord, or consume a release that Windows couldn't accept.
+fn finish_tap(win: VIRTUAL_KEY) -> bool {
+    if !matches!(win, VK_LWIN | VK_RWIN) {
+        return false;
+    }
+    let mut release = press(win, true);
+    unsafe {
+        release.Anonymous.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        let batch = [press(VK_LCONTROL, false), press(VK_LCONTROL, true), release];
+        match SendInput(&batch, size_of::<INPUT>() as i32) {
+            3 => true,
+            1 => {
+                let _ = SendInput(&batch[1..2], size_of::<INPUT>() as i32);
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
 unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
-        if code == HC_ACTION as i32 {
+        if code == HC_ACTION as i32 && enabled() {
             let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
             if k.dwExtraInfo != OURS {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+                if START_ONLY.load(Relaxed) {
+                    let key = VIRTUAL_KEY(k.vkCode as u16);
+                    let modified = matches!(key, VK_LWIN | VK_RWIN) && [VK_SHIFT, VK_MENU, VK_CONTROL].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0);
+                    let action = TAP.with_borrow_mut(|s| {
+                        if down && s.held != 0 && matches!(key, VK_LWIN | VK_RWIN) {
+                            // At WH_KEYBOARD_LL, the async state still describes
+                            // the instant before this down message.
+                            s.resync(GetAsyncKeyState(VK_LWIN.0 as i32) < 0, GetAsyncKeyState(VK_RWIN.0 as i32) < 0);
+                        }
+                        s.step(key, down, modified)
+                    });
+                    if action.key == Some(Key::Win) && finish_tap(key) {
+                        STATE.with_borrow(|(_, post)| {
+                            if let Some(post) = post {
+                                post(Key::Win);
+                            }
+                        });
+                        return LRESULT(1);
+                    }
+                    return CallNextHookEx(None, code, w, l);
+                }
                 let on = On { win: WIN.load(Relaxed), alt_tab: ALT_TAB.load(Relaxed), volume: VOLUME.load(Relaxed), clips: CLIPS.load(Relaxed), switching: SWITCHING.load(Relaxed) };
                 let v = STATE.with_borrow_mut(|(m, post)| {
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
@@ -283,41 +413,121 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
 }
 
-/// Install the hook. Does nothing if it is already there.
-pub fn start(post: Post<Key>) {
-    if THREAD.load(Relaxed) != 0 {
+/// Starting and stopping the Win tap listener must never pause the bar.
+/// One session owns the callback. A previous worker may still be unwinding
+/// when a new one starts after a game or an unlock.
+type Permit = Arc<AtomicBool>;
+struct Worker {
+    permit: Permit,
+    thread: Option<u32>,
+}
+
+#[derive(Default)]
+struct Listener(Option<Worker>);
+impl Listener {
+    fn request(&mut self) -> Option<Permit> {
+        if self.0.is_some() {
+            return None;
+        }
+        let permit = Arc::new(AtomicBool::new(true));
+        self.0 = Some(Worker { permit: permit.clone(), thread: None });
+        Some(permit)
+    }
+    fn ready(&mut self, permit: &Permit, thread: u32) -> bool {
+        let Some(worker) = self.0.as_mut().filter(|w| Arc::ptr_eq(&w.permit, permit)) else { return false };
+        worker.thread = Some(thread);
+        true
+    }
+    fn cancel(&mut self) -> Option<u32> {
+        let worker = self.0.take()?;
+        worker.permit.store(false, Release);
+        worker.thread
+    }
+    fn finished(&mut self, permit: &Permit) -> bool {
+        if self.0.as_ref().is_some_and(|w| Arc::ptr_eq(&w.permit, permit)) {
+            self.cancel();
+            return true;
+        }
+        false
+    }
+}
+static LISTENER: Mutex<Listener> = Mutex::new(Listener(None));
+
+thread_local! {
+    static PERMIT: std::cell::OnceCell<Permit> = const { std::cell::OnceCell::new() };
+}
+fn enabled() -> bool {
+    PERMIT.with(|p| p.get().is_some_and(|token| token.load(Acquire)))
+}
+
+fn listen(token: Permit, post: Post<Key>) {
+    if !token.load(Acquire) {
         return;
     }
-    let (tx, rx) = std::sync::mpsc::channel();
-    crate::util::thread("keys", move || unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        STATE.set((Machine::default(), Some(post)));
-        let h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0);
-        THREAD.store(GetCurrentThreadId(), Relaxed);
-        let _ = tx.send(());
+    STATE.set((Machine::default(), Some(post)));
+    unsafe {
+        // Publish the thread ID only once it owns a Win32 queue. A shutdown
+        // during startup either hits this check or leaves a wake in that queue.
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {}
-        if let Ok(h) = h {
-            let _ = UnhookWindowsHookEx(h);
+        let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+        if !LISTENER.lock().unwrap().ready(&token, GetCurrentThreadId()) {
+            return;
         }
-        THREAD.store(0, Relaxed);
-    });
-    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        PERMIT.with(|p| {
+            let _ = p.set(token);
+        });
+        if !enabled() {
+            return;
+        }
+        let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) else { return };
+        while enabled() && GetMessageW(&mut m, None, 0, 0).0 > 0 {}
+        let _ = UnhookWindowsHookEx(h);
+    }
 }
-/// Remove the hook entirely, for example while a game runs.
+
+pub fn start(post: Post<Key>, failed: Post<()>) {
+    let Some(token) = LISTENER.lock().unwrap().request() else { return };
+    let owned = token.clone();
+    let error = failed.clone();
+    let task = std::thread::Builder::new().name("keys".into()).stack_size(512 * 1024).spawn(move || {
+        listen(owned.clone(), post);
+        if LISTENER.lock().unwrap().finished(&owned) {
+            error(());
+        }
+    });
+    if task.is_err() && LISTENER.lock().unwrap().finished(&token) {
+        failed(());
+    }
+}
+
 pub fn stop() {
-    let t = THREAD.load(Relaxed);
-    if t != 0 {
+    SWITCHING.store(false, Relaxed);
+    // Always invalidate before waking. WM_NULL is inert even during shutdown.
+    if let Some(thread) = LISTENER.lock().unwrap().cancel() {
         unsafe {
-            let _ = PostThreadMessageW(t, WM_QUIT, WPARAM(0), LPARAM(0));
+            let _ = PostThreadMessageW(thread, WM_NULL, WPARAM(0), LPARAM(0));
         }
-        for _ in 0..50 {
-            if THREAD.load(Relaxed) == 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        SWITCHING.store(false, Relaxed);
+    }
+}
+
+#[test]
+fn cancellations_during_startup_and_late_exits_do_not_own_the_next_listener() {
+    let mut keys = Listener::default();
+    for i in 1..=2000 {
+        let cancelled = keys.request().unwrap();
+        assert!(keys.request().is_none());
+        assert_eq!(keys.cancel(), None);
+        let fresh = keys.request().unwrap();
+        assert!(!keys.ready(&cancelled, i));
+        assert!(keys.ready(&fresh, i + 1));
+        assert!(!keys.finished(&cancelled));
+        assert!(fresh.load(Acquire) && !cancelled.load(Acquire));
+        assert_eq!(keys.cancel(), Some(i + 1));
+        assert!(!fresh.load(Acquire));
+        assert!(!keys.finished(&fresh));
+        let fail = keys.request().unwrap();
+        assert!(keys.finished(&fail));
+        assert!(!keys.finished(&fail));
     }
 }
 
@@ -331,6 +541,47 @@ mod tests {
     const LWIN: u16 = VK_LWIN.0;
     const ALT: u16 = VK_LMENU.0;
     const TAB: u16 = VK_TAB.0;
+
+    #[test]
+    fn tap_keeps_all_shortcuts_native_and_handles_either_side() {
+        for win in [VK_LWIN, VK_RWIN] {
+            let mut s = WinTap::default();
+            assert_eq!(s.step(win, false, false), Verdict::default());
+            assert_eq!(s.step(win, true, false), Verdict::default());
+            assert_eq!(s.step(win, true, false), Verdict::default());
+            assert_eq!(s.step(win, false, false).key, Some(Key::Win));
+            for vk in [VK_E, VK_D, VK_R, VK_V, VK_SPACE, VK_A, VK_B, VK_S, VK_Q, VK_LSHIFT, VK_LMENU, VK_TAB, VIRTUAL_KEY(0x31)] {
+                s.step(win, true, false);
+                assert_eq!(s.step(vk, true, false), Verdict::default());
+                assert_eq!(s.step(win, false, false), Verdict::default());
+                assert_eq!(s.step(vk, false, false), Verdict::default());
+            }
+            assert_eq!(s.step(win, true, true), Verdict::default());
+            assert_eq!(s.step(win, false, false), Verdict::default());
+        }
+        let mut s = WinTap::default();
+        s.step(VK_LWIN, true, false);
+        s.step(VK_RWIN, true, false);
+        assert!(s.step(VK_LWIN, false, false).key.is_none());
+        assert!(s.step(VK_RWIN, false, false).key.is_none());
+    }
+    #[test]
+    fn lost_win_release_recovers_on_a_new_press_without_reclassifying_auto_repeat() {
+        for first in [VK_LWIN, VK_RWIN] {
+            for next in [VK_LWIN, VK_RWIN] {
+                let mut tap = WinTap::default();
+                tap.step(first, true, false);
+                tap.step(VK_E, true, false);
+                tap.resync(first == VK_LWIN, first == VK_RWIN);
+                tap.step(first, true, false);
+                assert!(tap.chord);
+                tap.resync(false, false);
+                tap.step(next, true, false);
+                assert_eq!(tap.step(next, false, false).key, Some(Key::Win));
+                assert_eq!(tap.step(next, false, false), Verdict::default());
+            }
+        }
+    }
 
     #[test]
     fn win_alone_opens_start_and_hides_it_from_windows() {
@@ -380,6 +631,19 @@ mod tests {
         let v = run(&mut m, &on, &[(TAB, false), (0x31, true), (ALT, false)]);
         assert_eq!(v[1], Verdict { swallow: true, mask: false, key: Some(Key::SwitchKey(0x31)) });
         assert_eq!(v[2], Verdict { swallow: false, mask: true, key: Some(Key::SwitchDone) });
+    }
+    #[test]
+    fn closing_a_window_needs_a_fresh_press() {
+        let mut m = Machine::default();
+        run(&mut m, &ALL, &[(ALT, true), (TAB, true)]);
+        let on = On { switching: true, ..ALL };
+        let key = VK_DELETE.0;
+        let v = run(&mut m, &on, &[(key, true), (key, true), (key, true), (key, false), (key, true), (key, false)]);
+        assert!(v.iter().all(|v| v.swallow));
+        assert_eq!(v.iter().map(|v| v.key).collect::<Vec<_>>(), [Some(Key::SwitchKey(key)), None, None, None, Some(Key::SwitchKey(key)), None]);
+        let arrow = VK_RIGHT.0;
+        let v = run(&mut m, &on, &[(arrow, true), (arrow, true)]);
+        assert!(v.iter().all(|v| v.key == Some(Key::SwitchKey(arrow))));
     }
     #[test]
     fn releases_follow_their_presses() {

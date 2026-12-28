@@ -74,24 +74,29 @@ fn overlay_style(ex: WINDOW_EX_STYLE) -> bool {
 }
 
 /// Would the taskbar show it?
-fn on_taskbar(h: HWND) -> bool {
+fn task_pid(h: HWND) -> Option<u32> {
     unsafe {
         if !IsWindowVisible(h).as_bool() {
-            return false;
+            return None;
         }
         let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
         if click_through(ex) {
-            return false;
+            return None;
         }
         let forced = ex.contains(WS_EX_APPWINDOW);
         if !forced && (ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_NOACTIVATE) || GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid())) {
-            return false;
+            return None;
         }
         // Apps may ask the taskbar to leave a window out.
         if !GetPropW(h, w!("ITaskList_Deleted")).is_invalid() || cloaked(h) {
-            return false;
+            return None;
         }
-        !matches!(class(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+        let class = class(h);
+        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return None;
+        }
+        let owner = owner_pid(h, &class);
+        (owner != 0).then_some(owner)
     }
 }
 
@@ -112,21 +117,31 @@ fn process_aumid(pid: u32) -> Option<String> {
         r.is_ok().then(|| text(&b))
     }
 }
-fn owner_of(h: HWND) -> Owner {
-    unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        // Store apps live inside a frame that belongs to someone else.
-        if class(h) == "ApplicationFrameWindow" {
-            if let Ok(c) = FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None) {
-                GetWindowThreadProcessId(c, Some(&mut pid));
-            }
+// A Store app can replace the content of a frame without replacing the frame.
+fn owner_pid(h: HWND, class: &str) -> u32 {
+    if class == "ApplicationFrameWindow" {
+        if let Ok(child) = unsafe { FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None) } {
+            return pid(child);
         }
-        Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid }
     }
+    pid(h)
+}
+
+fn owner_of(h: HWND, pid: u32) -> Owner {
+    Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid }
+}
+
+/// Only the window identity and z-order affect grouping. Captions, screens and
+/// minimisation still update the previews, but do not require a catalogue search.
+pub fn same_owners(previous: &[Win], next: &[Win]) -> bool {
+    previous.len() == next.len() && previous.iter().zip(next).all(|(a, b)| a.hwnd == b.hwnd && a.pid == b.pid && a.aumid == b.aumid && a.exe == b.exe)
 }
 
 impl Lister {
+    pub fn invalidate(&self, h: isize) {
+        self.owners.borrow_mut().remove(&h);
+    }
+
     /// Front to back.
     pub fn list(&self) -> Vec<Win> {
         unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
@@ -137,24 +152,117 @@ impl Lister {
         unsafe {
             let _ = EnumWindows(Some(add), LPARAM(&mut all as *mut _ as isize));
         }
-        let mut owners = self.owners.borrow_mut();
         let out: Vec<Win> = all
             .into_iter()
-            .filter(|h| on_taskbar(*h))
             .filter_map(|h| {
+                let owner = task_pid(h)?;
                 let t = title(id(h));
                 if t.is_empty() {
                     return None;
                 }
-                let o = owners.entry(id(h)).or_insert_with(|| owner_of(h)).clone();
+                // Property-store calls may dispatch messages. Do not retain a
+                // RefCell borrow while talking to the Shell.
+                let known = self.owners.borrow().get(&id(h)).filter(|o| o.pid == owner).cloned();
+                let o = known.unwrap_or_else(|| {
+                    let fresh = owner_of(h, owner);
+                    self.owners.borrow_mut().insert(id(h), fresh.clone());
+                    fresh
+                });
                 let monitor = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize };
                 Some(Win { hwnd: id(h), title: t, aumid: o.aumid, exe: o.exe, pid: o.pid, minimized: unsafe { IsIconic(h).as_bool() }, monitor })
             })
             .collect();
         let live: std::collections::HashSet<isize> = out.iter().map(|w| w.hwnd).collect();
-        owners.retain(|h, _| live.contains(h));
+        self.owners.borrow_mut().retain(|h, _| live.contains(h));
         out
     }
+}
+
+/// A tray click may reveal, restore or hide the main window. We only
+/// observe it. All clicks, including the second, go through Explorer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrayWindow {
+    window: isize,
+    owner: u32,
+    visible: bool,
+    minimized: bool,
+}
+impl TrayWindow {
+    fn snapshot(h: HWND) -> Self {
+        unsafe { Self { window: id(h), owner: pid(h), visible: IsWindowVisible(h).as_bool(), minimized: IsIconic(h).as_bool() } }
+    }
+
+    pub fn unchanged(self) -> bool {
+        let w = hwnd(self.window);
+        unsafe {
+            let popup = GetLastActivePopup(w);
+            Self::snapshot(w) == self && (popup == w || !IsWindowVisible(popup).as_bool())
+        }
+    }
+}
+
+fn tray_main_window(class: &str, minimized: bool, size: RECT) -> bool {
+    // Qt can have several top-level notification receivers per client.
+    !class.ends_with("TrayIconMessageWindowClass") && (minimized || (size.right.saturating_sub(size.left) >= 100 && size.bottom.saturating_sub(size.top) >= 72))
+}
+
+fn unique_tray_window(mut matches: impl Iterator<Item = TrayWindow>, active: u32, other_visible: &[u32]) -> Option<TrayWindow> {
+    let found = matches.next()?;
+    (found.owner != active && !other_visible.contains(&found.owner) && matches.next().is_none()).then_some(found)
+}
+
+pub fn tray_window(exe: &str, active: u32) -> Option<TrayWindow> {
+    if exe.get(1..3) != Some(":\\") || !exe.to_ascii_lowercase().ends_with(".exe") {
+        return None;
+    }
+    #[derive(Default)]
+    struct Scan {
+        candidates: Vec<TrayWindow>,
+        other_visible: Vec<u32>,
+    }
+    unsafe extern "system" fn collect(h: HWND, l: LPARAM) -> BOOL {
+        unsafe {
+            let scan = &mut *(l.0 as *mut Scan);
+            let style = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
+            if click_through(style) || pid(h) == std::process::id() {
+                return true.into();
+            }
+            if !style.contains(WS_EX_TOOLWINDOW) && !style.contains(WS_EX_NOACTIVATE) && !GetWindow(h, GW_OWNER).is_ok_and(|parent| !parent.is_invalid()) && GetWindowTextLengthW(h) > 0 {
+                let mut r = RECT::default();
+                if GetWindowRect(h, &mut r).is_ok() && tray_main_window(&class(h), IsIconic(h).as_bool(), r) {
+                    scan.candidates.push(TrayWindow::snapshot(h));
+                    return true.into();
+                }
+            }
+            if IsWindowVisible(h).as_bool() {
+                scan.other_visible.push(pid(h));
+            }
+        }
+        true.into()
+    }
+    let mut scan = Scan::default();
+    unsafe { EnumWindows(Some(collect), LPARAM(&mut scan as *mut _ as isize)) }.ok()?;
+    let mut paths = HashMap::new();
+    let matches = scan.candidates.into_iter().filter(|w| w.owner != 0 && *paths.entry(w.owner).or_insert_with(|| process_path(w.owner).is_some_and(|path| path.eq_ignore_ascii_case(exe))));
+    unique_tray_window(matches, active, &scan.other_visible).filter(|w| w.unchanged())
+}
+
+fn search_host(root: &str, path: &str) -> bool {
+    !root.is_empty()
+        && [r"Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe", r"Microsoft.Windows.Cortana_cw5n1h2txyewy\SearchUI.exe"]
+            .iter()
+            .any(|name| path.eq_ignore_ascii_case(&format!(r"{root}\SystemApps\{name}")))
+}
+
+/// Check the system app's full image path. Other UWP apps have the same class.
+pub fn windows_search(h: isize) -> bool {
+    use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+    if h == 0 || class(hwnd(h)) != "Windows.UI.Core.CoreWindow" {
+        return false;
+    }
+    let mut buffer = [0; 260];
+    let length = unsafe { GetWindowsDirectoryW(Some(&mut buffer)) } as usize;
+    length > 0 && length < buffer.len() && process_path(pid(hwnd(h))).is_some_and(|path| search_host(&String::from_utf16_lossy(&buffer[..length]), &path))
 }
 
 pub fn foreground() -> isize {
@@ -193,10 +301,15 @@ pub fn front(h: isize) {
     }
 }
 
-/// Let whoever wants to come to the front, as far as this is ours to give.
-pub fn let_forward() {
+/// Best effort after an explicit launch. Keep Windows' foreground rules
+/// intact for asynchronous shell events. Only explicit clicks use activate().
+pub fn request_foreground(h: isize) -> bool {
     unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let w = hwnd(h);
+        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() {
+            return false;
+        }
+        SetForegroundWindow(GetLastActivePopup(w)).as_bool()
     }
 }
 
@@ -313,16 +426,69 @@ pub fn is_shell(pid: u32) -> bool {
     unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut p)) };
     pid == 0 || pid == p
 }
-/// End a program, but never the desktop.
-pub fn end_task(pid: u32) -> bool {
-    !is_shell(pid) && end(pid)
+pub fn same_window(w: &Win) -> bool {
+    let h = hwnd(w.hwnd);
+    w.pid != 0 && owner_pid(h, &class(h)) == w.pid
 }
-pub fn end(pid: u32) -> bool {
-    unsafe {
-        let Ok(p) = OpenProcess(PROCESS_TERMINATE, false, pid) else { return false };
-        let r = TerminateProcess(p, 1).is_ok();
-        let _ = CloseHandle(p);
-        r
+
+/// An end-task confirmation only applies to the window and process that were
+/// present when the question was opened. A numeric PID alone is not sufficient.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskIdentity {
+    window: isize,
+    pid: u32,
+    started: u64,
+    image: String,
+}
+
+fn protected_image(path: &str) -> bool {
+    let name = path.rsplit('\\').next().unwrap_or_default();
+    name.is_empty()
+        || ["explorer.exe", "ApplicationFrameHost.exe", "ShellExperienceHost.exe", "StartMenuExperienceHost.exe", "dwm.exe", "audiodg.exe", "sihost.exe", "svchost.exe"]
+            .iter()
+            .any(|system| name.eq_ignore_ascii_case(system))
+}
+
+impl TaskIdentity {
+    fn read(p: HANDLE, window: isize, pid: u32) -> Option<Self> {
+        if pid == std::process::id() || is_shell(pid) || window == 0 || owner_pid(hwnd(window), &class(hwnd(window))) != pid {
+            return None;
+        }
+        let mut critical = BOOL::default();
+        let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+        unsafe {
+            IsProcessCritical(p, &mut critical).ok()?;
+            GetProcessTimes(p, &mut start, &mut end, &mut kernel, &mut user).ok()?;
+        }
+        if critical.as_bool() {
+            return None;
+        }
+        let started = u64::from(start.dwHighDateTime) << 32 | u64::from(start.dwLowDateTime);
+        let image = crate::util::image_path(p)?;
+        (started != 0 && !protected_image(&image)).then_some(Self { window, pid, started, image })
+    }
+
+    pub fn snapshot(window: isize, pid: u32) -> Option<Self> {
+        let p = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let target = Self::read(p, window, pid);
+        unsafe {
+            let _ = CloseHandle(p);
+        }
+        target
+    }
+
+    pub fn image(&self) -> &str {
+        &self.image
+    }
+
+    pub fn end_confirmed(&self) -> bool {
+        unsafe {
+            // Validate on the very handle used for the operation, and fail closed.
+            let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, self.pid) else { return false };
+            let ok = Self::read(p, self.window, self.pid).as_ref() == Some(self) && TerminateProcess(p, 1).is_ok();
+            let _ = CloseHandle(p);
+            ok
+        }
     }
 }
 pub fn elevated(pid: u32) -> bool {
@@ -429,6 +595,8 @@ pub enum Change {
     Foreground,
     /// The window in front moved or changed size; only with `FOLLOW`.
     Moved,
+    /// A Windows shell surface appeared. This is only a refresh hint.
+    ShellSurface,
     /// A taskbar window of Explorer was shown.
     Taskbar,
 }
@@ -443,6 +611,35 @@ thread_local! {
     static FOLLOWED: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
     static MOVED: Cell<Option<Instant>> = const { Cell::new(None) };
     static SHOWN: Cell<Option<Instant>> = const { Cell::new(None) };
+    static SHELL_SURFACE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Portable Windows 10 builds can read the inbox while WinRT refuses
+/// NotificationChanged. Reuse an existing event, without window text or a new hook.
+fn shell_surface(h: HWND) -> bool {
+    let now = Instant::now();
+    if SHELL_SURFACE.get().is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(180)) || class(h) != "Windows.UI.Core.CoreWindow" {
+        return false;
+    }
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+    }
+    if pid == 0 || !process_path(pid).is_some_and(|path| is_shell_surface(&path)) {
+        return false;
+    }
+    SHELL_SURFACE.set(Some(now));
+    true
+}
+
+fn is_shell_surface(path: &str) -> bool {
+    path.rsplit_once('\\').is_some_and(|(_, name)| name.eq_ignore_ascii_case("ShellExperienceHost.exe"))
+}
+#[test]
+fn shell_hint_matches_only_the_windows_executable_name() {
+    assert!(is_shell_surface(r"C:\Windows\SystemApps\shell\ShellExperienceHost.EXE"));
+    assert!(!is_shell_surface(r"D:\Apps\MyShellExperienceHost.exe"));
+    assert!(!is_shell_surface(r"D:\Apps\ShellExperienceHost.exe\anything.exe"));
 }
 
 /// Watch for what the shell hook does not report. Runs on its own thread; costs nothing while nothing happens.
@@ -466,6 +663,7 @@ pub fn watch(post: Post<Change>) {
                 MOVED.set(Some(now));
                 Change::Moved
             }
+            EVENT_OBJECT_UNCLOAKED if shell_surface(h) => Change::ShellSurface,
             EVENT_OBJECT_SHOW => {
                 if !matches!(class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
                     return;
@@ -520,28 +718,39 @@ pub fn watch(post: Post<Change>) {
     });
 }
 
+// VerQueryValueW returns an address within this block. Only index the
+// original allocation, and reject odd offsets and out-of-range lengths.
+fn version_words(block: &[u16], address: usize, words: usize) -> Option<&[u16]> {
+    let offset = address.checked_sub(block.as_ptr() as usize)?;
+    if offset & 1 != 0 {
+        return None;
+    }
+    block.get(offset / 2..)?.get(..words)
+}
+
 /// A readable name for a program without one: its file description, else the file name.
 pub fn describe(exe: &str) -> String {
     use windows::Win32::Storage::FileSystem::*;
     let read = || unsafe {
         let p = HSTRING::from(exe);
         let n = GetFileVersionInfoSizeW(&p, None);
-        if n == 0 {
+        if !(1..=1024 * 1024).contains(&n) {
             return None;
         }
-        let mut b = vec![0u8; n as usize];
+        let mut b = vec![0u16; (n as usize).div_ceil(2)];
         GetFileVersionInfoW(&p, None, n, b.as_mut_ptr() as _).ok()?;
         let (mut q, mut len) = (std::ptr::null_mut(), 0u32);
         if !VerQueryValueW(b.as_ptr() as _, w!(r"\VarFileInfo\Translation"), &mut q, &mut len).as_bool() || len < 4 {
             return None;
         }
-        let t = std::slice::from_raw_parts(q as *const u16, 2);
+        // Translation length is in bytes, FileDescription length is in UTF-16 code units.
+        let t = version_words(&b, q as usize, 2)?;
         let key = HSTRING::from(format!(r"\StringFileInfo\{:04x}{:04x}\FileDescription", t[0], t[1]));
-        if !VerQueryValueW(b.as_ptr() as _, &key, &mut q, &mut len).as_bool() || len < 2 {
+        if !VerQueryValueW(b.as_ptr() as _, &key, &mut q, &mut len).as_bool() || !(2..=257).contains(&len) {
             return None;
         }
-        let s = text(std::slice::from_raw_parts(q as *const u16, len as usize));
-        (!s.trim().is_empty()).then(|| s.trim().to_string())
+        let s = text(version_words(&b, q as usize, len as usize)?);
+        (!s.trim().is_empty() && !s.chars().any(char::is_control)).then(|| s.trim().to_string())
     };
     read().unwrap_or_else(|| file_stem(exe))
 }
@@ -550,6 +759,40 @@ pub fn describe(exe: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn version_strings_stay_in_the_queried_block() {
+        let block = [9u16, 11, 12, 0];
+        let base = block.as_ptr() as usize;
+        assert_eq!(version_words(&block, base + 2, 3), Some(&block[1..]));
+        for (addr, len) in [(0, 3), (base - 1, 1), (base + 1, 1), (base + 2, 4), (base + 8, 1), (base, usize::MAX), (usize::MAX, 1)] {
+            assert!(version_words(&block, addr, len).is_none());
+        }
+    }
+
+    #[test]
+    fn confirmations_do_not_follow_reused_pids_or_protected_processes() {
+        let original = TaskIdentity { window: 12, pid: 35, started: 66, image: r"D:\App\Editor.exe".into() };
+        assert_ne!(original, TaskIdentity { started: 67, ..original.clone() });
+        assert_ne!(original, TaskIdentity { window: 99, ..original.clone() });
+        assert_ne!(original, TaskIdentity { image: "Browser.exe".into(), ..original.clone() });
+        for image in ["", r"D:\Windows\Explorer.EXE", "DWM.EXE", "audiodg.exe", "ApplicationFrameHost.exe", "SVCHOST.exe"] {
+            assert!(protected_image(image));
+        }
+        assert!(!protected_image(original.image()));
+    }
+    #[test]
+    fn grouping_tracks_identity_and_order_even_when_handles_are_reused() {
+        let w = Win { hwnd: 2, pid: 3, exe: "app.exe".into(), aumid: "profile".into(), title: "tab".into(), monitor: 1, minimized: false };
+        let other = Win { hwnd: 4, ..w.clone() };
+        let original = [w.clone(), other.clone()];
+        let change = |a| same_owners(&original, &[a, other.clone()]);
+        assert!(change(Win { title: "page".into(), monitor: 2, minimized: true, ..w.clone() }));
+        assert!(!change(Win { pid: 5, ..w.clone() }));
+        assert!(!change(Win { aumid: "profile2".into(), ..w.clone() }));
+        assert!(!change(Win { exe: "other.exe".into(), ..w.clone() }));
+        assert!(!same_owners(&original, &[other, w]));
+        assert!(!same_owners(&original, &original[..1]));
+    }
     #[test]
     fn a_program_windows_never_saw_as_a_game_is_not_listed() {
         assert!(!listed_game(""));
@@ -578,6 +821,39 @@ mod tests {
         assert!(!is_fullscreen_window("IslandWindow", WS_POPUP, false, screen, screen));
         assert!(!is_fullscreen_window("Windows.UI.Core.CoreWindow", WS_POPUP, false, screen, screen));
     }
+    #[test]
+    fn tray_retry_requires_one_inactive_main_window_and_no_menu() {
+        let normal = RECT { right: 600, bottom: 400, ..Default::default() };
+        assert!(!tray_main_window("TrayIconMessageWindowClass", false, normal));
+        assert!(!tray_main_window("Qt6TrayIconMessageWindowClass", true, normal));
+        assert!(!tray_main_window("Helper", false, RECT::default()));
+        assert!(tray_main_window("Main", true, RECT::default()));
+        assert!(tray_main_window("Main", false, normal));
+        let hidden = TrayWindow { window: 10, owner: 42, visible: false, minimized: false };
+        let shown = TrayWindow { visible: true, ..hidden };
+        let minimized = TrayWindow { minimized: true, ..shown };
+        assert_ne!(hidden, shown);
+        assert_ne!(shown, minimized);
+        for w in [hidden, shown, minimized] {
+            assert_eq!(unique_tray_window([w].into_iter(), 7, &[9]), Some(w));
+            assert_eq!(unique_tray_window([w].into_iter(), 42, &[]), None);
+            assert_eq!(unique_tray_window([w].into_iter(), 7, &[42]), None);
+            assert_eq!(unique_tray_window([w, TrayWindow { window: 11, ..w }].into_iter(), 7, &[]), None);
+        }
+        assert_eq!(unique_tray_window(std::iter::empty(), 7, &[]), None);
+    }
+
+    #[test]
+    fn search_must_be_the_system_host() {
+        let root = r"D:\Windows";
+        let search = r"D:\WINDOWS\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe";
+        assert!(search_host(root, search));
+        assert!(search_host(root, r"D:\Windows\SystemApps\Microsoft.Windows.Cortana_cw5n1h2txyewy\SearchUI.exe"));
+        assert!(!search_host(r"D:\other", search));
+        assert!(!search_host(root, r"D:\Windows\SearchApp.exe"));
+        assert!(!search_host(root, &format!("{search}.exe")));
+    }
+
     #[test]
     fn click_through_and_overlay_styles() {
         assert!(click_through(WS_EX_TRANSPARENT | WS_EX_LAYERED));

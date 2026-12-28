@@ -136,9 +136,33 @@ pub fn short_path(p: &std::path::Path) -> String {
     }
 }
 
+/// Paired colours from the active Windows contrast theme, as 0xRRGGBB.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContrastTheme {
+    pub background: u32,
+    pub text: u32,
+    pub highlight: u32,
+    pub selected_text: u32,
+}
+
+fn contrast_theme() -> Option<ContrastTheme> {
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    let size = std::mem::size_of::<HIGHCONTRASTW>() as u32;
+    let mut info = HIGHCONTRASTW { cbSize: size, ..Default::default() };
+    // A read-only query on startup and system colour changes. The theme
+    // name belongs to Windows and is intentionally never dereferenced.
+    unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, size, Some((&mut info as *mut HIGHCONTRASTW).cast()), Default::default()) }.ok()?;
+    if !info.dwFlags.contains(HCF_HIGHCONTRASTON) {
+        return None;
+    }
+    let read = |slot| unsafe { GetSysColor(slot) }.swap_bytes() >> 8;
+    Some(ContrastTheme { background: read(COLOR_WINDOW), text: read(COLOR_WINDOWTEXT), highlight: read(COLOR_HIGHLIGHT), selected_text: read(COLOR_HIGHLIGHTTEXT) })
+}
+
 /// Choices the user made in Windows that the shell follows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SystemLook {
+    pub contrast: Option<ContrastTheme>,
     pub dark: bool,
     pub transparency: bool,
     pub animations: bool,
@@ -146,6 +170,12 @@ pub struct SystemLook {
     pub polish: bool,
     /// The accent colour of Windows as `0xrrggbb`. Programs with moving wallpapers can keep it in step with the picture.
     pub accent: Option<u32>,
+}
+impl SystemLook {
+    /// Deterministic settings for previews and offscreen tests.
+    pub fn preview(dark: bool) -> Self {
+        Self { dark, transparency: true, animations: true, h24: true, polish: false, accent: None, contrast: None }
+    }
 }
 pub fn russian_ui() -> bool {
     unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x19 }
@@ -160,6 +190,7 @@ pub fn system_look() -> SystemLook {
         windows::Win32::Globalization::GetUserDefaultLocaleName(&mut lang);
         let h24 = reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sShortTime").is_none_or(|f| f.contains('H'));
         SystemLook {
+            contrast: contrast_theme(),
             dark: reg_u32(HKEY_CURRENT_USER, P, "SystemUsesLightTheme") != Some(1),
             transparency: reg_u32(HKEY_CURRENT_USER, P, "EnableTransparency") != Some(0),
             animations: anim.as_bool(),
@@ -181,6 +212,48 @@ pub struct Monitor {
     pub h: i32,
     pub scale: f32,
     pub primary: bool,
+}
+/// Local display key for layout selection and verifying a brightness target.
+/// Never persist a device path, connector name or monitor serial number.
+pub(crate) fn monitor_key(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let adapter = HSTRING::from(name);
+    let mut device = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+    if !unsafe { EnumDisplayDevicesW(&adapter, 0, &mut device, EDD_GET_DEVICE_INTERFACE_NAME) }.as_bool() {
+        return None;
+    }
+    let id = text(&device.DeviceID);
+    if id.is_empty() || !device.StateFlags.contains(DISPLAY_DEVICE_ACTIVE) {
+        return None;
+    }
+    // One GDI surface can mirror several monitors. Use the shared layout there.
+    if unsafe { EnumDisplayDevicesW(&adapter, 1, &mut device, EDD_GET_DEVICE_INTERFACE_NAME) }.as_bool() {
+        return None;
+    }
+    let token = id.bytes().fold(0xcbf29ce484222325_u64, |v, b| (v ^ b.to_ascii_uppercase() as u64).wrapping_mul(0x100000001b3));
+    Some(format!("{token:016x}"))
+}
+
+pub fn display_keys(screens: &[Monitor]) -> std::collections::HashMap<isize, String> {
+    let keys: Vec<_> = screens.iter().filter_map(|s| Some((s.id, monitor_key(&s.name)?))).collect();
+    keys.iter().filter(|(_, key)| keys.iter().filter(|(_, other)| key == other).count() == 1).cloned().collect()
+}
+
+impl Monitor {
+    /// Read the current display mode only at creation and on a display change.
+    pub fn refresh_rate(&self) -> u32 {
+        if self.name.is_empty() {
+            return 60;
+        }
+        let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if unsafe { EnumDisplaySettingsW(&HSTRING::from(self.name.as_str()), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool() {
+            mode.dmDisplayFrequency
+        } else {
+            60
+        }
+    }
 }
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
@@ -265,13 +338,38 @@ pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Both anonymous pipes must belong to a live instance of this executable.
+pub(crate) fn check_reader_parent() -> std::io::Result<()> {
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    fn server(pipe: &impl AsRawHandle) -> io::Result<u32> {
+        let mut pid = 0;
+        unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }.map_err(io::Error::other)?;
+        Ok(pid)
+    }
+
+    let pid = server(&io::stdin())?;
+    if pid != server(&io::stdout())? || pid == std::process::id() || process_path(pid).is_none_or(|path| Some(path) != process_path(std::process::id())) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 pub fn process_path(pid: u32) -> Option<String> {
     unsafe {
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let (mut b, mut n) = ([0u16; 1024], 1024u32);
-        let r = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n);
+        let path = image_path(p);
         let _ = CloseHandle(p);
-        r.ok()?;
+        path
+    }
+}
+
+pub(crate) fn image_path(p: HANDLE) -> Option<String> {
+    unsafe {
+        let (mut b, mut n) = ([0u16; 1024], 1024u32);
+        QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n).ok()?;
         Some(String::from_utf16_lossy(&b[..n as usize]))
     }
 }
@@ -286,13 +384,16 @@ pub fn file_stem(path: &str) -> String {
     std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Seconds since the last key press or mouse move.
-pub fn idle_seconds() -> u32 {
+/// Milliseconds since the last input in this session. No key data is read.
+pub fn idle_millis() -> Option<u32> {
     unsafe {
         let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-        let _ = GetLastInputInfo(&mut i);
-        windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(i.dwTime) / 1000
+        GetLastInputInfo(&mut i).as_bool().then(|| windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(i.dwTime))
     }
+}
+/// Seconds since the last key press or mouse move.
+pub fn idle_seconds() -> u32 {
+    idle_millis().unwrap_or(u32::MAX) / 1000
 }
 
 pub fn user_name() -> String {

@@ -70,6 +70,10 @@ impl Frame {
             self.shape.SetFillBrush(&b)
         }
     }
+    pub fn outline(&self, gfx: &Gfx, thickness: f32, col: Color) -> Result<()> {
+        self.shape.SetStrokeThickness(thickness)?;
+        self.shape.SetStrokeBrush(&gfx.compositor.CreateColorBrushWithColor(ui_color(col))?)
+    }
     pub fn at(&self) -> Option<Rect> {
         self.at.get()
     }
@@ -241,11 +245,20 @@ pub fn soft_edges(gfx: &Gfx, strip: &Layer, scroller: &Visual, y: f32, view: f32
         }
         g.ColorStops()?.Append(&s)?;
     }
-    g.StartAnimation(h!("Offset"), &expr(format!("Vector2(0, -s.Offset.Y - {y})"))?)?;
+    // A tile can move to another row without rebuilding the mask or
+    // changing the scroll expression on every turn of the wheel.
+    move_soft_edges(strip, y)?;
+    let position = expr("Vector2(0, -s.Offset.Y - tile.StripTop)".into())?;
+    position.SetReferenceParameter(h!("tile"), &strip.visual.Properties()?)?;
+    g.StartAnimation(h!("Offset"), &position)?;
     let b = c.CreateMaskBrush()?;
     b.SetSource(strip.brush())?;
     b.SetMask(&g)?;
     strip.visual.SetBrush(&b)
+}
+
+pub fn move_soft_edges(strip: &Layer, y: f32) -> Result<()> {
+    strip.visual.Properties()?.InsertScalar(h!("StripTop"), y)
 }
 
 /// The blinking line in a text field.
@@ -277,22 +290,32 @@ impl Caret {
 /// How far the pointer reaches: icons near it grow. One per bar.
 pub struct Lens {
     pub props: CompositionPropertySet,
+    growth: f32,
 }
 impl Lens {
     pub fn new(gfx: &Gfx) -> Result<Lens> {
         let props = gfx.compositor.CreatePropertySet()?;
         props.InsertScalar(h!("x"), 0.0)?;
         props.InsertScalar(h!("k"), 0.0)?;
-        Ok(Lens { props })
+        props.InsertScalar(h!("m"), 0.0)?;
+        Ok(Lens { props, growth: 1.0 })
     }
-    /// Let a visual centred at `x` (in the lens' coordinates) grow up to `max` times.
-    pub fn attach(&self, v: &Visual, reach: f32, max: f32) -> Result<()> {
+    /// Move the common peak without rebuilding the strip or any icon bitmap.
+    pub fn set_growth(&mut self, growth: f32) -> Result<()> {
+        if self.growth != growth {
+            self.props.InsertScalar(h!("m"), growth - 1.0)?;
+            self.growth = growth;
+        }
+        Ok(())
+    }
+    /// Let a visual grow as the pointer approaches its centre.
+    pub fn attach(&self, v: &Visual, reach: f32) -> Result<()> {
         let c = v.Compositor()?;
         let near = "Max(0, 1 - Abs(this.Target.Offset.X + this.Target.Size.X / 2 - l.x) / r)";
-        let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Vector3(1 + l.k * m * {near} * {near} * (3 - 2 * {near}), 1 + l.k * m * {near} * {near} * (3 - 2 * {near}), 1)")))?;
+        let e =
+            c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Vector3(1 + l.k * l.m * {near} * {near} * (3 - 2 * {near}), 1 + l.k * l.m * {near} * {near} * (3 - 2 * {near}), 1)")))?;
         e.SetReferenceParameter(h!("l"), &self.props)?;
         e.SetScalarParameter(h!("r"), reach)?;
-        e.SetScalarParameter(h!("m"), max - 1.0)?;
         v.StartAnimation(h!("Scale"), &e)
     }
     pub fn follow(&self, x: f32) -> Result<()> {
@@ -302,7 +325,7 @@ impl Lens {
     pub fn strength(&self, k: f32, time: Duration) -> Result<()> {
         let c = self.props.Compositor()?;
         let a = c.CreateScalarKeyFrameAnimation()?;
-        a.InsertKeyFrame(1.0, k)?;
+        a.InsertKeyFrameWithEasingFunction(1.0, k, &crate::glass::ease(&c)?)?;
         a.SetDuration(span(time.max(Duration::from_millis(1))))?;
         self.props.StartAnimation(h!("k"), &a)
     }

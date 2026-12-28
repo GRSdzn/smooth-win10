@@ -105,13 +105,7 @@ fn desktop_sources() {
     let mapped: Vec<_> = wins
         .iter()
         .map(|w| {
-            let id = tasks::own_shortcut(&w.aumid, &links, &list).map(str::to_string).or_else(|| tasks::match_app(&w.aumid, &w.exe, &list).map(|i| installed[i].id.clone())).unwrap_or_else(|| {
-                if w.exe.is_empty() {
-                    w.aumid.clone()
-                } else {
-                    w.exe.clone()
-                }
-            });
+            let id = tasks::window_id(&w.aumid, &w.exe, &links, &list, &ids).to_owned();
             (w.hwnd, id)
         })
         .collect();

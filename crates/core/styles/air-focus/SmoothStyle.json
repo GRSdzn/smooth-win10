@@ -1,0 +1,73 @@
+{
+  "smooth_style": 1,
+  "style": {
+    "skin": {
+      "theme": "dark",
+      "glass": "live",
+      "tint": 0.53,
+      "tone": 0,
+      "outline": true,
+      "accent": "#ededed"
+    },
+    "animations": true,
+    "style": "calm",
+    "speed": "normal",
+    "marquee": true,
+    "album_colour": false,
+    "order": [
+      "cpu",
+      "pill",
+      "apps",
+      "status"
+    ],
+    "hidden_modules": [],
+    "compact_widgets": false,
+    "icon_size": 26,
+    "slot": 42,
+    "edge_gap": 12,
+    "side_gap": 16,
+    "show_date": true,
+    "show_volume": false,
+    "show_language": true,
+    "battery_text": "inside",
+    "show_media": false,
+    "disk": "free",
+    "labels": true,
+    "indicator": "line",
+    "highlight_active": false,
+    "magnify": true,
+    "hover_lift": 0,
+    "icon_effect": "pulse",
+    "animate_launch": true,
+    "motion": {
+      "show": {
+        "effect": "air-focus",
+        "duration_ms": 320,
+        "delay_ms": 0
+      },
+      "hide": {
+        "effect": "air-focus",
+        "duration_ms": 320,
+        "delay_ms": 0
+      }
+    },
+    "module_motion": {},
+    "edge_indicator": true,
+    "edge_depth": 2,
+    "edge_dwell_ms": null,
+    "leave_delay_ms": 450,
+    "blur": 36,
+    "module_glass": {
+      "apps": {
+        "density": 38,
+        "blur": 42
+      },
+      "status": {
+        "density": 45,
+        "blur": 34
+      }
+    },
+    "corner_radius": 10,
+    "hover_zoom": 16
+  }
+}

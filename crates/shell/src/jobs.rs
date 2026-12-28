@@ -1,6 +1,7 @@
 //! Work done away from the interface: files, network, pictures. Each job sends its result back.
 use smooth_core::agents::Agent;
 use smooth_core::color::Color;
+use smooth_core::config::Island;
 use smooth_core::date::{self, Date};
 use smooth_core::feeds::{self, Town, Weather};
 use smooth_core::i18n::tr;
@@ -22,25 +23,31 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Everything that arrives from other threads.
 pub enum Msg {
-    Key(os::keys::Key),
+    Key(u64, os::keys::Key),
+    StartKeyUnavailable(u64),
     Track(Option<os::media::Track>),
     Players(Vec<os::media::Player>),
     Levels([f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
     Net(os::net::Net),
-    Screens(Vec<os::power::Screen>),
+    Screens(os::power::Reading),
     InUse(os::privacy::InUse),
     Notes(os::notify::Event),
     Tray(os::tray::Event),
+    Promoted(crate::win10::TrayPermit, Vec<crate::win10::BackgroundIcon>),
+    TrayUnavailable(crate::win10::TrayPermit),
     Windows(os::wins::Change),
-    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
+    StripColour(std::sync::Weak<crate::adaptive::Target>, Option<u32>),
+    Stats(u64, os::stats::Reading, Option<Vec<os::stats::Process>>),
     Copied(Copied),
     /// The pointer moves with something dragged out of the stash.
     Dragged,
     /// It has been let go; `true` when somebody took it.
     Taken(bool),
-    Icon(String, Option<Pixels>),
+    Icon(String, u64, Option<Pixels>),
     LaunchFailed(String),
+    Jumps(std::sync::Weak<os::jump::Request>, Vec<os::jump::Entry>),
+    JumpFailed(String),
     /// The id and the name of an app that is gone, or what went wrong.
     Uninstalled(String, String, Result<(), String>),
     Apps(Vec<os::apps::App>),
@@ -48,13 +55,13 @@ pub enum Msg {
     AppsChanged,
     /// What is pinned to the Windows taskbar.
     Pins(Vec<smooth_core::tasks::Shortcut>),
-    Name(String, String),
+    Name(std::sync::Weak<str>, String),
     Recent(Vec<(String, String)>),
     Files(String, Vec<os::files::Hit>),
-    Weather(Option<Weather>),
-    Towns(Vec<Town>),
-    Events(Vec<Event>),
-    Github(Vec<(Date, u8, u32)>),
+    Weather(u64, Option<Weather>),
+    Towns(u64, Vec<Town>),
+    Events(u64, Vec<Event>),
+    Github(u64, Vec<(Date, u8, u32)>),
     Limits(Vec<Plan>, Found),
     Release(crate::update::Answer),
     /// How much of the new version is here, 0–1.
@@ -71,22 +78,40 @@ pub enum Msg {
     Picked(Option<(Color, i32, i32, bool)>),
 }
 
+/// Independent generations let the UI invalidate work even when no new request
+/// follows (for example after removing the last private calendar).
+#[derive(Clone, Copy)]
+pub enum Feed {
+    Weather,
+    Towns,
+    Calendars,
+    Github,
+    Stats,
+    Keys,
+}
+
+#[derive(Default)]
+struct Signals {
+    woken: AtomicBool,
+    generations: [AtomicU64; Feed::Keys as usize + 1],
+}
+
 /// A way back to the interface's thread, which it wakes up.
 #[derive(Clone)]
 pub struct Link {
     tx: Sender<Msg>,
     host: isize,
-    woken: Arc<AtomicBool>,
+    signals: Arc<Signals>,
 }
 impl Link {
     pub fn new(host: isize) -> (Link, Receiver<Msg>) {
         let (tx, rx) = channel();
-        (Link { tx, host, woken: Default::default() }, rx)
+        (Link { tx, host, signals: Default::default() }, rx)
     }
     pub fn send(&self, m: Msg) {
         let _ = self.tx.send(m);
         // One wake-up is enough for any number of messages.
-        if !self.woken.swap(true, SeqCst) {
+        if !self.signals.woken.swap(true, SeqCst) {
             unsafe {
                 let _ = PostMessageW(Some(hwnd(self.host)), crate::win::WAKE, WPARAM(0), LPARAM(0));
             }
@@ -94,32 +119,88 @@ impl Link {
     }
     /// Call before reading the messages.
     pub fn awake(&self) {
-        self.woken.store(false, SeqCst);
+        self.signals.woken.store(false, SeqCst);
     }
-    pub fn post<T: 'static>(&self, wrap: fn(T) -> Msg) -> Post<T> {
-        let me = Mutex::new(self.clone());
-        Arc::new(move |v| me.lock().unwrap().send(wrap(v)))
+    pub fn invalidate(&self, feed: Feed) -> u64 {
+        self.signals.generations[feed as usize].fetch_add(1, SeqCst).wrapping_add(1)
+    }
+    fn current(&self, feed: Feed, turn: u64) -> bool {
+        self.signals.generations[feed as usize].load(SeqCst) == turn
+    }
+    /// Check again on the UI thread. Settings can change after the worker
+    /// has already queued its result. No private URLs travel in the reply.
+    pub fn accepts(&self, m: &Msg) -> bool {
+        match m {
+            Msg::Weather(n, _) => self.current(Feed::Weather, *n),
+            Msg::Towns(n, _) => self.current(Feed::Towns, *n),
+            Msg::Events(n, _) => self.current(Feed::Calendars, *n),
+            Msg::Github(n, _) => self.current(Feed::Github, *n),
+            Msg::Stats(n, _, _) => self.current(Feed::Stats, *n),
+            Msg::Key(n, _) | Msg::StartKeyUnavailable(n) => self.current(Feed::Keys, *n),
+            _ => true,
+        }
+    }
+    pub fn post<T: 'static>(&self, wrap: impl Fn(T) -> Msg + Send + Sync + 'static) -> Post<T> {
+        let me = self.clone();
+        Arc::new(move |v| me.send(wrap(v)))
+    }
+    pub fn key_callbacks(&self) -> (Post<os::keys::Key>, Post<()>) {
+        let id = self.signals.generations[Feed::Keys as usize].load(SeqCst);
+        (self.post(move |key| Msg::Key(id, key)), self.post(move |()| Msg::StartKeyUnavailable(id)))
     }
 }
 
 /// Loads pictures. Windows takes some 35 ms for one icon of a store app, hence several threads.
-pub struct Loader(Sender<String>);
+pub struct Loader(Sender<PictureJob>);
+enum PictureJob {
+    Promoted(crate::win10::TrayPermit),
+    Icon(String, u64),
+    Describe(std::sync::Weak<str>),
+    Edge(std::sync::Weak<crate::adaptive::Target>),
+}
 impl Loader {
     pub fn new(link: &Link) -> Loader {
-        let (tx, rx) = channel::<String>();
+        let (tx, rx) = channel::<PictureJob>();
         let rx = Arc::new(Mutex::new(rx));
-        for _ in 0..4 {
+        for _ in 0..crate::icon_cache::WORKERS {
             let (rx, link) = (rx.clone(), link.clone());
             thread("pictures", move || loop {
-                let Ok(key) = rx.lock().unwrap().recv() else { return };
-                let p = crate::icons::load(&key);
-                link.send(Msg::Icon(key, p));
+                let Ok(job) = rx.lock().unwrap().recv() else { return };
+                match job {
+                    PictureJob::Promoted(permit) => {
+                        let icons = crate::win10::background(&permit);
+                        link.send(Msg::Promoted(permit, icons));
+                    }
+                    PictureJob::Describe(request) => {
+                        let description = request.upgrade().map(|path| os::wins::describe(&path)).unwrap_or_default();
+                        link.send(Msg::Name(request, description));
+                    }
+                    PictureJob::Icon(key, ticket) => {
+                        let p = crate::icons::load(&key);
+                        link.send(Msg::Icon(key, ticket, p));
+                    }
+                    PictureJob::Edge(request) => {
+                        let colour = crate::adaptive::sample(&request);
+                        link.send(Msg::StripColour(request, colour));
+                    }
+                }
             });
         }
         Loader(tx)
     }
-    pub fn load(&self, key: String) {
-        let _ = self.0.send(key);
+    pub fn promoted(&self, permit: crate::win10::TrayPermit) {
+        let _ = self.0.send(PictureJob::Promoted(permit));
+    }
+    pub fn describe(&self, names: &mut crate::names::Names) {
+        if let Some(request) = names.next_load() {
+            let _ = self.0.send(PictureJob::Describe(request));
+        }
+    }
+    pub fn load(&self, key: String, ticket: u64) {
+        let _ = self.0.send(PictureJob::Icon(key, ticket));
+    }
+    pub fn sample(&self, target: &Arc<crate::adaptive::Target>) {
+        let _ = self.0.send(PictureJob::Edge(Arc::downgrade(target)));
     }
 }
 
@@ -194,11 +275,41 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
     })
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StatsPlan {
+    pub want: os::stats::Counters,
+    pub top: Option<os::stats::RankBy>,
+    pub interval: u64,
+}
+
+impl StatsPlan {
+    pub fn for_visible(widget: Option<Island>, visible: impl Fn(Island) -> bool, activity: bool, letter: Option<char>, seconds: u64) -> Self {
+        use os::stats::{DriveScope, RankBy};
+        let expanded = widget.filter(|w| matches!(w, Island::Cpu | Island::Memory | Island::Disk | Island::Network));
+        let needed = |i| expanded == Some(i) || visible(i);
+        let disk = needed(Island::Disk);
+        let want = os::stats::Counters {
+            cpu: needed(Island::Cpu),
+            memory: needed(Island::Memory),
+            disk: disk.then_some(if expanded == Some(Island::Disk) { DriveScope::Overview } else { DriveScope::Bar(letter) }),
+            disk_activity: disk && (activity || expanded == Some(Island::Disk)),
+            network: needed(Island::Network),
+        };
+        if want == os::stats::Counters::default() {
+            return Self::default();
+        }
+        let top = match expanded {
+            Some(Island::Cpu) => Some(RankBy::Processor),
+            Some(Island::Memory) => Some(RankBy::Memory),
+            _ => None,
+        };
+        Self { want, top, interval: if expanded.is_some() { 1000 } else { seconds.clamp(1, 5) * 1000 } }
+    }
+}
+
 pub struct StatsRequest {
-    /// List top processes by memory (true) or processor use (false).
-    pub top: Option<bool>,
-    pub disk: bool,
-    pub network: bool,
+    pub plan: StatsPlan,
+    pub epoch: u64,
 }
 
 pub fn stats(link: &Link) -> Sender<StatsRequest> {
@@ -210,8 +321,17 @@ pub fn stats(link: &Link) -> Sender<StatsRequest> {
             while let Ok(t) = rx.try_recv() {
                 request = t;
             }
-            let now = s.sample(request.disk, request.network);
-            link.send(Msg::Stats(now, request.top.map(|m| s.top(6, m))));
+            if !link.current(Feed::Stats, request.epoch) {
+                continue;
+            }
+            let now = s.sample(request.plan.want);
+            if !link.current(Feed::Stats, request.epoch) {
+                continue;
+            }
+            let top = request.plan.top.and_then(|m| s.top(6, m));
+            if link.current(Feed::Stats, request.epoch) {
+                link.send(Msg::Stats(request.epoch, now, top));
+            }
         }
     });
     tx
@@ -229,6 +349,10 @@ pub fn apps(link: &Link) {
         }
         link.send(Msg::Pins(pins));
         let mut v = os::apps::installed();
+        if v.is_empty() {
+            // An interrupted shell enumeration must not erase the existing catalogue.
+            return;
+        }
         for g in os::apps::steam() {
             // Steam puts shortcuts of its own into the Start menu.
             if !v.iter().any(|a| a.name == g.name) {
@@ -270,13 +394,18 @@ pub fn uninstall(link: &Link, a: os::apps::App) {
         link.send(Msg::Uninstalled(a.id, a.name, done));
     });
 }
-pub fn describe(link: &Link, exe: String) {
+
+pub fn jumps(link: &Link, request: &Arc<os::jump::Request>) {
+    let token = Arc::downgrade(request);
     let link = link.clone();
-    thread("name", move || {
-        let name = os::wins::describe(&exe);
-        link.send(Msg::Name(exe, name));
+    thread("jump list", move || {
+        let entries = os::jump::query(&token).unwrap_or_default();
+        if token.strong_count() != 0 {
+            link.send(Msg::Jumps(token, entries));
+        }
     });
 }
+
 pub fn recent(link: &Link) {
     let link = link.clone();
     thread("recent", move || link.send(Msg::Recent(os::apps::recent(6))));
@@ -308,13 +437,28 @@ pub fn files(link: &Link, query: String) {
     });
 }
 
+fn fetch(link: &Link, feed: Feed, name: &str, url: String, parse: impl FnOnce(u64, Option<&str>) -> Option<Msg> + Send + 'static) {
+    let turn = link.invalidate(feed);
+    let link = link.clone();
+    thread(name, move || {
+        if !link.current(feed, turn) {
+            return;
+        }
+        let text = os::web::get(&url).ok();
+        if link.current(feed, turn) {
+            if let Some(m) = parse(turn, text.as_deref()) {
+                link.send(m);
+            }
+        }
+    });
+}
+
 pub fn weather(link: &Link, t: &Town) {
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day&hourly=temperature_2m,weather_code,precipitation_probability&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=7",
         t.lat, t.lon
     );
-    let link = link.clone();
-    thread("weather", move || link.send(Msg::Weather(os::web::get(&url).ok().and_then(|j| feeds::weather(&j)))));
+    fetch(link, Feed::Weather, "weather", url, |turn, text| Some(Msg::Weather(turn, text.and_then(feeds::weather))));
 }
 pub fn towns(link: &Link, name: &str) {
     let lang = if smooth_core::i18n::russian() {
@@ -325,20 +469,31 @@ pub fn towns(link: &Link, name: &str) {
         "en"
     };
     let url = format!("https://geocoding-api.open-meteo.com/v1/search?count=6&language={lang}&name={}", smooth_core::search::encode(name));
-    let link = link.clone();
-    thread("towns", move || link.send(Msg::Towns(os::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default())));
+    fetch(link, Feed::Towns, "towns", url, |turn, text| Some(Msg::Towns(turn, text.map(feeds::towns).unwrap_or_default())));
 }
 /// Calendars from last year to next year; a calendar that cannot be fetched keeps its last copy.
 pub fn calendars(link: &Link, urls: Vec<String>) {
+    let turn = link.invalidate(Feed::Calendars);
     let link = link.clone();
     thread("calendars", move || {
+        let current = || link.current(Feed::Calendars, turn);
+        if !current() {
+            return;
+        }
         let today = Date::of(os::util::local_now());
         let dir = data_dir().join("calendars");
         let _ = std::fs::create_dir_all(&dir);
         let mut all = vec![];
-        for u in &urls {
-            let copy = dir.join(format!("{:016x}.ics", hash(u)));
-            let text = match os::web::get(u) {
+        for u in urls {
+            if !current() {
+                return;
+            }
+            let copy = dir.join(format!("{:016x}.ics", hash(&u)));
+            let response = os::web::get(&u);
+            if !current() {
+                return;
+            }
+            let text = match response {
                 Ok(t) if t.contains("BEGIN:VCALENDAR") => {
                     let _ = smooth_core::store::write_atomic(&copy, t.as_bytes());
                     t
@@ -347,8 +502,10 @@ pub fn calendars(link: &Link, urls: Vec<String>) {
             };
             all.extend(ics::events(&text, today.add(-60), today.add(370), &to_local));
         }
-        all.sort_by_key(|e| e.start);
-        link.send(Msg::Events(all));
+        if current() {
+            all.sort_by_key(|e| e.start);
+            link.send(Msg::Events(turn, all));
+        }
     });
 }
 fn hash(s: &str) -> u64 {
@@ -359,12 +516,7 @@ pub fn github(link: &Link, user: &str) {
         return;
     }
     let url = format!("https://github.com/users/{user}/contributions");
-    let link = link.clone();
-    thread("github", move || {
-        if let Ok(t) = os::web::get(&url) {
-            link.send(Msg::Github(feeds::contributions(&t)));
-        }
-    });
+    fetch(link, Feed::Github, "github", url, |turn, text| Some(Msg::Github(turn, feeds::contributions(text?))));
 }
 
 /// Where the status line command leaves what Claude Code told it.
@@ -496,4 +648,85 @@ pub fn choose_icon(link: &Link, id: String) {
             link.send(Msg::ChosenIcon(id, p));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_win_events_do_not_reopen_start_after_resuming() {
+        let (link, rx) = Link::new(0);
+        // Keep this test local. No window messages or real keystrokes.
+        link.signals.woken.store(true, SeqCst);
+        let (send, failed) = link.key_callbacks();
+        send(os::keys::Key::Win);
+        link.invalidate(Feed::Keys);
+        failed(());
+        assert!(!link.accepts(&rx.try_recv().unwrap()));
+        assert!(!link.accepts(&rx.try_recv().unwrap()));
+        (link.key_callbacks().0)(os::keys::Key::Win);
+        assert!(link.accepts(&rx.try_recv().unwrap()));
+    }
+
+    #[test]
+    fn only_a_visible_widget_requests_process_and_drive_activity() {
+        use os::stats::RankBy;
+        let hidden = |_| false;
+        assert_eq!(StatsPlan::for_visible(None, hidden, true, Some('D'), 2), StatsPlan::default());
+        let bar = StatsPlan::for_visible(None, |i| i == Island::Disk || i == Island::Cpu, false, Some('D'), 5);
+        assert_eq!(bar.want.disk, Some(os::stats::DriveScope::Bar(Some('D'))));
+        assert!(bar.want.cpu && !bar.want.memory && !bar.want.network && !bar.want.disk_activity);
+        assert_eq!((bar.interval, bar.top), (5000, None));
+        let popup = |i| StatsPlan::for_visible(Some(i), hidden, false, None, 5);
+        assert_eq!(popup(Island::Disk).want.disk, Some(os::stats::DriveScope::Overview));
+        assert!(popup(Island::Disk).want.disk_activity);
+        let mem = popup(Island::Memory);
+        assert_eq!(mem.top, Some(RankBy::Memory));
+        assert!(mem.want.memory && !mem.want.cpu);
+        let cpu = popup(Island::Cpu);
+        assert_eq!((cpu.interval, cpu.top), (1000, Some(RankBy::Processor)));
+        assert!(cpu.want.cpu && !cpu.want.memory && cpu.want.disk.is_none() && !cpu.want.network);
+    }
+
+    #[test]
+    fn switching_widgets_or_hiding_invalidates_queued_lists() {
+        let (link, _rx) = Link::new(0);
+        let reply = || Msg::Stats(link.invalidate(Feed::Stats), Default::default(), Some(vec![]));
+        let cpu = reply();
+        let mem = reply();
+        assert!(!link.accepts(&cpu));
+        assert!(link.accepts(&mem));
+        link.invalidate(Feed::Stats);
+        assert!(!link.accepts(&mem));
+    }
+
+    #[test]
+    fn removed_feed_rejects_already_queued_results_including_weather_retry() {
+        let (link, _rx) = Link::new(0);
+        let worker = link.clone();
+        let pending = [
+            (Feed::Weather, Msg::Weather(worker.invalidate(Feed::Weather), None)),
+            (Feed::Towns, Msg::Towns(worker.invalidate(Feed::Towns), vec![])),
+            (Feed::Calendars, Msg::Events(worker.invalidate(Feed::Calendars), vec![])),
+            (Feed::Github, Msg::Github(worker.invalidate(Feed::Github), vec![])),
+        ];
+        for (feed, reply) in pending {
+            assert!(link.accepts(&reply));
+            link.invalidate(feed);
+            assert!(!link.accepts(&reply));
+        }
+        assert!(link.accepts(&Msg::AppsChanged));
+    }
+
+    #[test]
+    fn later_town_query_wins_even_if_the_text_matches_an_old_query() {
+        let (link, _rx) = Link::new(0);
+        let old = Msg::Towns(link.invalidate(Feed::Towns), vec![]);
+        link.invalidate(Feed::Towns);
+        let last = Msg::Towns(link.invalidate(Feed::Towns), vec![]);
+        link.invalidate(Feed::Weather);
+        assert!(link.accepts(&last));
+        assert!(!link.accepts(&old));
+    }
 }

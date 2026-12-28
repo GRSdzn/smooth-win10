@@ -6,6 +6,20 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+// A full UHD 8K frame fits. Validate dimensions before computing a stride
+// or allocating from an externally supplied bitmap header.
+pub(crate) const MAX_OUTPUT_BYTES: usize = 144 * 1024 * 1024;
+pub(crate) fn output_bytes(w: u32, h: u32) -> Option<usize> {
+    let count = u64::from(w) * u64::from(h);
+    (w > 0 && h > 0 && w <= 32_768 && h <= 32_768 && count <= (MAX_OUTPUT_BYTES / 4) as u64).then(|| count as usize * 4)
+}
+fn buffer(n: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(n).ok()?;
+    bytes.resize(n, 0);
+    Some(bytes)
+}
+
 /// Premultiplied BGRA.
 #[derive(Clone, PartialEq)]
 pub struct Pixels {
@@ -31,16 +45,16 @@ impl Pixels {
             let (y0, y1) = (y * self.h / h, ((y + 1) * self.h / h).max(y * self.h / h + 1));
             for x in 0..w {
                 let (x0, x1) = (x * self.w / w, ((x + 1) * self.w / w).max(x * self.w / w + 1));
-                let mut s = [0u32; 4];
+                let mut s = [0u64; 4];
                 for yy in y0..y1 {
                     for p in self.bgra[((yy * self.w + x0) * 4) as usize..((yy * self.w + x1) * 4) as usize].as_chunks::<4>().0 {
                         for i in 0..4 {
-                            s[i] += p[i] as u32;
+                            s[i] += u64::from(p[i]);
                         }
                     }
                 }
                 let n = (y1 - y0) * (x1 - x0);
-                out.extend(s.map(|v| (v / n) as u8));
+                out.extend(s.map(|v| (v / u64::from(n)) as u8));
             }
         }
         Pixels { w, h, bgra: out }
@@ -92,7 +106,7 @@ fn copy_out(f: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<
         }
         let c = f.CreateFormatConverter()?;
         c.Initialize(&src, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
+        let mut bgra = output_bytes(w, h).and_then(buffer).ok_or(Error::from(E_OUTOFMEMORY))?;
         c.CopyPixels(std::ptr::null(), w * 4, &mut bgra)?;
         Ok(Pixels { w, h, bgra })
     }
@@ -155,12 +169,12 @@ pub fn from_hbitmap(b: HBITMAP) -> Option<Pixels> {
         if GetObjectW(b.into(), size_of::<BITMAP>() as i32, Some(&mut m as *mut _ as _)) == 0 || m.bmWidth <= 0 || m.bmHeight == 0 {
             return None;
         }
-        let (w, h) = (m.bmWidth, m.bmHeight.abs());
+        let (w, h) = (m.bmWidth, m.bmHeight.checked_abs()?);
         let mut bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
             ..Default::default()
         };
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
+        let mut bgra = buffer(output_bytes(w as u32, h as u32)?)?;
         let dc = GetDC(None);
         let n = GetDIBits(dc, b, 0, h as u32, Some(bgra.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS);
         ReleaseDC(None, dc);
@@ -233,6 +247,13 @@ pub fn trim(p: Pixels) -> Pixels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn output_budget_includes_8k_and_rejects_unreasonable_headers() {
+        assert_eq!(output_bytes(7680, 4320), Some(132_710_400));
+        for (w, h) in [(0, 1), (1, 0), (1, u32::MAX), (u32::MAX, u32::MAX), (20_000, 20_000)] {
+            assert_eq!(output_bytes(w, h), None);
+        }
+    }
     #[test]
     fn trimming_keeps_the_drawing() {
         let mut p = Pixels { w: 32, h: 32, bgra: vec![0; 32 * 32 * 4] };

@@ -49,6 +49,18 @@ pub fn pins_first(order: &mut [String], pins: &[String]) {
     order.sort_by_key(|id| pins.iter().position(|p| p == id).unwrap_or(pins.len()));
 }
 
+fn explorer_file(path: &str) -> bool {
+    path.rsplit_once('\\').is_some_and(|(_, name)| name.eq_ignore_ascii_case("explorer.exe"))
+}
+
+fn canonical(id: &str) -> &str {
+    if id.eq_ignore_ascii_case(EXPLORER) {
+        EXPLORER
+    } else {
+        id
+    }
+}
+
 /// Finds the installed app a window belongs to. `apps` are `(id, program behind the shortcut)`.
 pub fn match_app(aumid: &str, exe: &str, apps: &[(&str, &str)]) -> Option<usize> {
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
@@ -61,8 +73,8 @@ pub fn match_app(aumid: &str, exe: &str, apps: &[(&str, &str)]) -> Option<usize>
         return None;
     }
     // Folder windows do not say whose they are.
-    if exe.to_lowercase().ends_with("\\explorer.exe") {
-        if let Some(i) = apps.iter().position(|a| same(a.0, EXPLORER)) {
+    if explorer_file(exe) {
+        if let Some(i) = apps.iter().position(|a| same(a.0, EXPLORER) && (!explorer_file(a.1) || same(a.1, exe))) {
             return Some(i);
         }
     }
@@ -70,21 +82,39 @@ pub fn match_app(aumid: &str, exe: &str, apps: &[(&str, &str)]) -> Option<usize>
         return Some(i);
     }
     // Launchers that update themselves: `…\Name\Update.exe` or `…\Name\Name.exe` starts `…\Name\app-1.2\Name.exe`.
-    let split = |p: &str| p.rfind('\\').map(|i| (p[..=i].to_lowercase(), p[i + 1..].to_lowercase()));
-    let (dir, name) = split(exe)?;
-    let same_name = apps.iter().position(|a| split(a.1).is_some_and(|(d, n)| (n == "update.exe" || n == name) && dir.starts_with(&d)));
-    // Games are below the folder of Steam, but they are not Steam.
-    if same_name.is_some() || dir.contains("\\steamapps\\") {
-        return same_name;
+    let (dir, name) = exe.split_at(exe.rfind('\\')? + 1);
+    let (dir, name) = (dir.to_lowercase(), name.to_lowercase());
+    let game = dir.contains("\\steamapps\\");
+    let mut helper = None;
+    for (i, &(_, path)) in apps.iter().enumerate() {
+        let Some(slash) = path.rfind('\\') else { continue };
+        let (parent, file) = path.split_at(slash + 1);
+        // Reject unrelated shortcuts without allocating two lowercase strings per entry.
+        // Folding a non-ASCII directory can change its byte length.
+        let folded;
+        let parent = if parent.is_ascii() {
+            parent
+        } else {
+            folded = parent.to_lowercase();
+            &folded
+        };
+        if !dir.get(..parent.len()).is_some_and(|p| p.eq_ignore_ascii_case(parent)) {
+            continue;
+        }
+        let file = file.to_lowercase();
+        if file == "update.exe" || file == name {
+            return Some(i);
+        }
+        // A helper below its launcher is a last resort. A later exact name still wins.
+        // Games under Steam's library must keep their own icons.
+        if helper.is_none() && !game && dir.len() > parent.len() {
+            let own = file.trim_end_matches(".exe").trim_end_matches("launcher").trim_end_matches(['.', '-', '_', ' ']);
+            if own.len() > 2 && name.starts_with(own) {
+                helper = Some(i);
+            }
+        }
     }
-    // Programs that leave their windows to a helper further down: `…\Steam.exe` to `…\bin\steamwebhelper.exe`,
-    // `…\Name.Launcher.exe` to `…\v1.2\Name.Client.exe`.
-    apps.iter().position(|a| {
-        split(a.1).is_some_and(|(d, n)| {
-            let own = n.trim_end_matches(".exe").trim_end_matches("launcher").trim_end_matches(['.', '-', '_', ' ']);
-            own.len() > 2 && name.starts_with(own) && dir.len() > d.len() && dir.starts_with(&d)
-        })
-    })
+    helper
 }
 
 /// Which task owns a media session? Each window supplies (task, app id, executable).
@@ -125,20 +155,24 @@ pub fn mend(pins: &[String], shortcuts: &[Shortcut], apps: &[(&str, &str)]) -> V
     // Also repair pins saved by builds that mistook that name for a program.
     let explorer = shortcuts.iter().find(|s| s.id.eq_ignore_ascii_case(EXPLORER));
     for pin in pins {
-        let p = if pin.eq_ignore_ascii_case(EXPLORER) || explorer.is_some_and(|s| !pin.is_empty() && (pin == &s.program || pin == &s.file)) { EXPLORER } else { pin.as_str() };
-        let known = p == EXPLORER || apps.iter().any(|a| a.0 == p);
-        let shortcut = shortcuts.iter().find(|s| s.id == p);
+        let p = if explorer.is_some_and(|s| !pin.is_empty() && (pin.eq_ignore_ascii_case(&s.program) || pin.eq_ignore_ascii_case(&s.file))) { EXPLORER } else { canonical(pin) };
+        let known = apps.iter().find(|a| a.0.eq_ignore_ascii_case(p)).map(|a| a.0);
+        let shortcut = shortcuts.iter().find(|s| s.id.eq_ignore_ascii_case(p));
         let exe = if p.contains(":\\") { p } else { shortcut.map_or("", |s| &s.program) };
-        let app = if known { None } else { match_app("", exe, apps) };
-        let id = match app {
-            Some(i) => apps[i].0,
-            None if known || apps.is_empty() => p,
-            None if exe.is_empty() => shortcut.map_or(p, |s| s.file.as_str()),
-            None => exe,
+        let id = if p == EXPLORER || apps.is_empty() {
+            p
+        } else if let Some(id) = known {
+            id
+        } else if let Some(i) = match_app("", exe, apps) {
+            apps[i].0
+        } else if exe.is_empty() {
+            shortcut.map_or(p, |s| s.file.as_str())
+        } else {
+            exe
         };
-        let id = id.to_string();
-        if !out.contains(&id) {
-            out.push(id);
+        let id = canonical(id);
+        if !out.iter().any(|known| known.eq_ignore_ascii_case(id)) {
+            out.push(id.to_owned());
         }
     }
     out
@@ -149,6 +183,54 @@ pub fn mend(pins: &[String], shortcuts: &[Shortcut], apps: &[(&str, &str)]) -> V
 pub fn own_shortcut<'a>(aumid: &str, shortcuts: &'a [Shortcut], apps: &[(&str, &str)]) -> Option<&'a str> {
     let s = shortcuts.iter().find(|s| !aumid.is_empty() && s.id.eq_ignore_ascii_case(aumid))?;
     (s.program.is_empty() && !s.file.is_empty() && !apps.iter().any(|a| a.0.eq_ignore_ascii_case(aumid))).then_some(&s.file)
+}
+
+/// Pins arrive before AppsFolder. A window that opens during that interval
+/// must share the exact key of its pin, including the spelling of a bare path.
+/// An explicit profile shortcut takes precedence over a shared executable.
+pub fn window_id<'a>(aumid: &'a str, exe: &'a str, shortcuts: &'a [Shortcut], apps: &[(&'a str, &str)], pins: &'a [String]) -> &'a str {
+    let pinned = |key: &str| pins.iter().find(|p| p.eq_ignore_ascii_case(key)).map(String::as_str);
+    if aumid.eq_ignore_ascii_case(EXPLORER) {
+        // App::windows can run once before even the shortcut list arrives.
+        // Match an older profile's literal spelling until mend updates it.
+        if let Some(key) = pinned(EXPLORER) {
+            return key;
+        }
+        if explorer_file(exe) {
+            if let Some(key) = pinned(exe) {
+                return key;
+            }
+        }
+        return EXPLORER;
+    }
+    if !aumid.is_empty() {
+        if let Some(id) = pinned(aumid) {
+            return id;
+        }
+        if let Some(file) = own_shortcut(aumid, shortcuts, apps) {
+            return pinned(file).unwrap_or(file);
+        }
+    }
+    if let Some(i) = match_app(aumid, exe, apps) {
+        return canonical(apps[i].0);
+    }
+    if exe.is_empty() {
+        return aumid;
+    }
+    if let Some(path) = pinned(exe) {
+        return path;
+    }
+    // A folder may have no AUMID. Once the catalog is available, a file with
+    // the same name elsewhere must not claim the system Explorer pin.
+    if explorer_file(exe) && !apps.iter().any(|a| a.0.eq_ignore_ascii_case(EXPLORER)) {
+        return pinned(EXPLORER).unwrap_or(EXPLORER);
+    }
+    if apps.is_empty() {
+        if let Some(id) = shortcuts.iter().filter(|s| s.program.eq_ignore_ascii_case(exe)).find_map(|s| pinned(&s.id)) {
+            return id;
+        }
+    }
+    exe
 }
 
 #[cfg(test)]
@@ -201,6 +283,16 @@ mod tests {
         assert_eq!(match_app("", r"C:\P\Other\gopher.exe", &apps), None, "too short a name to go by");
     }
     #[test]
+    fn shortcuts_match_the_whole_directory_and_prefer_an_exact_name_to_a_helper() {
+        let apps = [("Client", r"D:\Tools\Client.Launcher.EXE"), ("App", r"D:\tools\V2\CLIENTUI.EXE"), ("D", r"D:\Редактор\ОКНО.EXE")];
+        assert_eq!(match_app("", r"d:\tools\v2\v3\clientui.exe", &apps), Some(1));
+        assert_eq!(match_app("", r"D:\Toolset\V2\ClientUi.exe", &apps), None);
+        assert_eq!(match_app("", r"d:\РЕДАКТОР\app-5\окно.exe", &apps), Some(2));
+        assert_eq!(match_app("", r"D:\工具\bin\client.exe", &apps), None);
+        let same = [("U", r"D:\École\UPDATE.EXE")];
+        assert_eq!(match_app("", r"d:\éCOLE\bin\Writer.exe", &same), Some(0));
+    }
+    #[test]
     fn explorer_display_names_are_never_launch_targets() {
         let apps = [("Notes", ""), (EXPLORER, r"D:\Windows\explorer.exe")];
         let shortcut = Shortcut { id: EXPLORER.into(), program: "Проводник".into(), file: r"D:\Pins\File Explorer.lnk".into() };
@@ -213,6 +305,51 @@ mod tests {
         assert_eq!(grouped.len(), 1);
         assert!(grouped[0].pinned && grouped[0].windows == [9]);
     }
+    #[test]
+    fn explorer_keeps_its_slot_while_pins_and_apps_arrive() {
+        for raw in ["microsoft.windows.explorer", r"D:\Windows\Explorer.exe"] {
+            let first_frame = s(&["Before", raw, "After"]);
+            for aumid in ["", EXPLORER] {
+                assert_eq!(window_id(aumid, r"D:\WINDOWS\EXPLORER.EXE", &[], &[], &first_frame), raw);
+            }
+        }
+        let shortcut = Shortcut { id: EXPLORER.into(), program: String::new(), file: r"D:\Pins\Explorer.lnk".into() };
+        let links = std::slice::from_ref(&shortcut);
+        let catalog = [("microsoft.windows.explorer", r"D:\Windows\Explorer.exe")];
+        let saved = s(&["Before", EXPLORER, r"d:\pins\explorer.LNK", "After"]);
+        let mut order = vec![];
+        for apps in [&[][..], &catalog[..]] {
+            let pins = mend(&saved, links, apps);
+            assert_eq!(pins, s(&["Before", EXPLORER, "After"]));
+            for aumid in ["", EXPLORER, "microsoft.windows.explorer"] {
+                let key = window_id(aumid, r"D:\WINDOWS\EXPLORER.EXE", links, apps, &pins);
+                let tasks = arrange(&mut order, &pins, &[(9, key.into()), (10, key.into())], &[]);
+                assert_eq!(order, pins);
+                assert_eq!(tasks[1].windows, [9, 10]);
+                assert!(tasks[1].pinned);
+                let closed = arrange(&mut order, &pins, &[], &[]);
+                assert_eq!(closed.len(), 3);
+                assert_eq!(closed[1].id, EXPLORER);
+            }
+        }
+        assert_eq!(window_id("", r"D:\Other\explorer.exe", links, &catalog, &saved), r"D:\Other\explorer.exe");
+    }
+
+    #[test]
+    fn pinned_apps_share_an_id_with_their_windows_without_combining_profiles() {
+        let links =
+            [Shortcut { id: "App.Pin".into(), program: r"D:\App\app.exe".into(), ..Default::default() }, Shortcut { id: "App.Work".into(), file: r"D:\Pins\Work.lnk".into(), ..Default::default() }];
+        let pins = s(&["App.Pin", "App.Work", r"D:\Other\Tool.exe"]);
+        assert_eq!(window_id("", r"d:\app\APP.EXE", &links, &[], &pins), "App.Pin");
+        assert_eq!(window_id("app.work", r"d:\app\APP.EXE", &links, &[], &pins), "App.Work");
+        assert_eq!(window_id("", r"d:\other\tool.exe", &links, &[], &pins), pins[2]);
+        let catalog = [("App", r"D:\App\app.exe")];
+        let normalized = mend(&s(&["app.pin", "APP", "APP.WORK"]), &links, &catalog);
+        assert_eq!(normalized, s(&["App", r"D:\Pins\Work.lnk"]));
+        assert_eq!(window_id("", r"d:\app\APP.EXE", &links, &catalog, &normalized), "App");
+        assert_eq!(window_id("app.work", r"d:\app\APP.EXE", &links, &catalog, &normalized), normalized[1]);
+    }
+
     #[test]
     fn pins_that_cannot_be_started_are_exchanged() {
         let apps = [("Edge", r"C:\Edge\msedge.exe"), ("Steam", r"C:\Steam\steam.exe"), ("Vpn", r"C:\P\Vpn\Vpn.Launcher.exe")];

@@ -18,10 +18,15 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 pub struct Gfx {
     pub compositor: Compositor,
+    surfaces: CompositionGraphicsDevice,
+    raster: Raster,
+}
+
+/// Drawing resources which do not need a connection to the desktop compositor.
+pub struct Raster {
     pub factory: ID2D1Factory1,
     device: RefCell<ID2D1Device>,
     d3d: RefCell<ID3D11Device>,
-    surfaces: CompositionGraphicsDevice,
     pub shared: Rc<Shared>,
     /// Bumped when the graphics device is replaced; every surface must be painted again.
     generation: Cell<u64>,
@@ -30,11 +35,14 @@ pub struct Gfx {
 /// Painting happens on the processor: a page is a few milliseconds of work, once, and every
 /// movement after that belongs to the system compositor. A device on the graphics card paints no
 /// faster and costs some 80 MB of driver memory, a dozen threads, and on laptops an awake card.
-fn d3d_device() -> Result<ID3D11Device> {
+fn d3d_device(software_only: bool) -> Result<ID3D11Device> {
     unsafe {
         let mut dev = None;
         let mut last = Error::empty();
         for kind in [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE] {
+            if software_only && kind != D3D_DRIVER_TYPE_WARP {
+                break;
+            }
             match D3D11CreateDevice(None, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, None) {
                 Ok(()) => break,
                 Err(e) => last = e,
@@ -44,24 +52,26 @@ fn d3d_device() -> Result<ID3D11Device> {
     }
 }
 
+impl std::ops::Deref for Gfx {
+    type Target = Raster;
+    fn deref(&self) -> &Raster {
+        &self.raster
+    }
+}
+
 impl Gfx {
     /// The calling thread needs a dispatcher queue.
     pub fn new() -> Result<Rc<Gfx>> {
         unsafe {
             let compositor = Compositor::new()?;
-            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let d3d = d3d_device()?;
-            let device = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
-            let surfaces = compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device)?;
-            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, generation: Cell::new(1) }))
+            let raster = Raster::create(false)?;
+            let surfaces = compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&*raster.device.borrow())?;
+            Ok(Rc::new(Gfx { compositor, surfaces, raster }))
         }
     }
     /// Only what is needed to measure text.
     pub fn fonts() -> Result<Shared> {
         unsafe { Shared::new(&D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?) }
-    }
-    pub fn generation(&self) -> u64 {
-        self.generation.get()
     }
     /// Call when the display changes or painting fails. Returns true when everything must be repainted.
     pub fn recover(&self) -> bool {
@@ -70,7 +80,7 @@ impl Gfx {
                 return false;
             }
             let made = (|| -> Result<()> {
-                let d3d = d3d_device()?;
+                let d3d = d3d_device(false)?;
                 let device = self.factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
                 self.surfaces.cast::<ICompositionGraphicsDeviceInterop>()?.SetRenderingDevice(&device)?;
                 *self.d3d.borrow_mut() = d3d;
@@ -101,6 +111,25 @@ impl Gfx {
             size: Cell::new((0, 0)),
             painted: Cell::new(0),
         })
+    }
+}
+
+impl Raster {
+    /// Command-line snapshots and checks must not allocate desktop targets,
+    /// animation trees, a compositor or a hardware rendering device.
+    pub fn software() -> Result<Self> {
+        Self::create(true)
+    }
+    fn create(software_only: bool) -> Result<Self> {
+        unsafe {
+            let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d3d = d3d_device(software_only)?;
+            let device = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
+            Ok(Self { shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), generation: Cell::new(1) })
+        }
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation.get()
     }
     /// Paint into memory instead of on screen. Pixels are premultiplied BGRA.
     pub fn offscreen(&self, w: u32, h: u32, scale: f32, draw: impl FnOnce(&mut Painter)) -> Result<Vec<u8>> {

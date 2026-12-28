@@ -8,7 +8,7 @@ use smooth_compose::parts::{glide, soft_edges, Caret, Frame, Lens, Marquee, Wave
 use smooth_compose::play;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
 use smooth_core::color::Color;
-use smooth_core::config::Edge;
+use smooth_core::config::{Edge, IconEffect};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Spring};
 use std::collections::{BTreeMap, HashMap};
@@ -29,8 +29,65 @@ pub struct Cx<'a> {
 }
 
 const TILE: f32 = 480.0;
-/// How much an icon grows right under the pointer.
-const GROWTH: f32 = 1.2;
+// Compute the sum before rounding at wheel resolution. At the end of
+// long catalogues, an f32 sum can accumulate an extra unit on each tick.
+fn direct_offset(old: f32, by: f32) -> f32 {
+    (((f64::from(old) + f64::from(by)) * 120.0).round() / 120.0) as f32
+}
+
+fn moves_pixels(from: f32, to: f32, k: f32) -> bool {
+    (from * k).round() != (to * k).round()
+}
+
+#[test]
+fn subpixel_motion_accumulates_and_turns_back_immediately() {
+    for notch in [46.0_f32, 69.0, 92.0, 115.0, 138.0, 184.0] {
+        for k in [0.88_f32, 1.0, 1.25, 1.5, 1.75, 2.0] {
+            let mut offset = 0.0;
+            let mut sent = 0;
+            for step in (1..=24000).chain((0..24000).rev()) {
+                let to = direct_offset(offset, if (step as f32 * notch / 120.0) > offset { notch / 120.0 } else { -notch / 120.0 });
+                if moves_pixels(offset, to, k) {
+                    sent += 1;
+                }
+                offset = to;
+                if step % 120 == 0 {
+                    assert_eq!(offset, (step / 120) as f32 * notch);
+                }
+            }
+            assert_eq!(offset, 0.0);
+            if notch == 46.0 && k == 1.0 {
+                assert_eq!(sent, 18400);
+            }
+        }
+    }
+}
+
+// Three rows fit a small upload. Keep the same physical size for the
+// last tile too, so reversing at the bottom never resizes the surface.
+pub(crate) const START_TILE: f32 = 3.0 * views::start::TILE;
+
+fn strip_span(total: f32, scroll: f32, view: f32, tile: f32) -> (i32, i32) {
+    let last = ((total / tile).ceil() as i32 - 1).max(0);
+    let from = ((scroll / tile - 0.5).floor() as i32).clamp(0, last);
+    let to = (((scroll + view) / tile + 0.5).floor() as i32).clamp(from, last);
+    (from, to)
+}
+
+#[test]
+fn start_strips_cover_the_view_in_both_directions() {
+    for h in [160.0_f32, 309.0, 529.0, 924.0] {
+        let total = START_TILE * 73.0 + 29.0;
+        let steps = (total - h) as i32;
+        for offset in (0..=steps).chain((0..=steps).rev()).step_by(7) {
+            let at = offset as f32;
+            let (lo, hi) = strip_span(total, at, h, START_TILE);
+            assert!(lo as f32 * START_TILE <= at && (hi + 1) as f32 * START_TILE >= at + h);
+            assert!(hi - lo < (h / START_TILE).ceil() as i32 + 2);
+            assert!((hi as f32) * START_TILE < total);
+        }
+    }
+}
 
 pub fn px(r: Rect, k: f32) -> Rect {
     let (x, y) = ((r.x * k).round(), (r.y * k).round());
@@ -44,8 +101,97 @@ pub enum Place {
     Body(usize),
 }
 
+/// Start can have thousands of entries. On vertically ordered pages, skip
+/// everything below the pointer, then stop as soon as the preceding row ends.
+/// Floating buttons inside a card can violate bottom order. Keep the original
+/// back-to-front hit test for those pages and small menus.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Rows(bool);
+
+impl Rows {
+    pub fn for_spots(spots: &[Spot]) -> Self {
+        Self(
+            spots.len() >= 32
+                && spots.windows(2).all(|pair| {
+                    let (a, b) = (pair[0].r, pair[1].r);
+                    a.y <= b.y && a.bottom() <= b.bottom()
+                }),
+        )
+    }
+
+    pub fn hit(self, spots: &[Spot], x: f32, y: f32) -> Option<usize> {
+        if !self.0 {
+            return spots.iter().rposition(|s| s.r.contains(x, y));
+        }
+        let end = spots.partition_point(|s| s.r.y <= y);
+        for at in (0..end).rev() {
+            let r = spots[at].r;
+            if r.bottom() <= y {
+                break;
+            }
+            if r.contains(x, y) {
+                return Some(at);
+            }
+        }
+        None
+    }
+}
+
 /// The scrolled part. It is painted in strips, and only the ones near the view exist.
+type StartIcons = Vec<crate::ui::TileIcon>;
+
+/// Visible tiles first. Fill any spare slots from one row on either side.
+/// Kept strips farther away can wait until the direction changes.
+fn request_tiles(strips: &BTreeMap<i32, StartIcons>, scroll: f32, height: f32, cache: &mut crate::icon_cache::IconCache, mut issue: impl FnMut(String, u64)) {
+    for padding in [0., views::start::TILE] {
+        for tile in strips.values().flatten() {
+            if tile.pending.is_empty() || tile.frame.bottom() <= scroll - padding || tile.frame.y >= scroll + height + padding {
+                continue;
+            }
+            for key in &tile.pending {
+                if let Some((id, ticket)) = cache.tile(key) {
+                    issue(id, ticket);
+                    if !cache.available() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+#[test]
+fn start_reads_the_current_view_then_one_neighbour_and_drops_the_rest() {
+    use crate::icon_cache::{IconCache, WORKERS};
+    use crate::ui::TileIcon;
+    let st = State::new(Default::default(), smooth_platform::util::SystemLook::preview(true));
+    let tile = |id: &str, y| TileIcon::new(&st, id, rect(10., y, 40., 40.));
+    let mut strips = BTreeMap::new();
+    strips.insert(1, vec![tile("far", 0.), tile("near", 320.), tile("duplicate", 390.)]);
+    strips.insert(2, vec![tile("duplicate", 390.), tile("visible", 410.), tile("next", 520.), tile("farther", 850.)]);
+    assert!(st.wanted.borrow().is_empty());
+    let mut cache = IconCache::default();
+    let mut records = vec![];
+    request_tiles(&strips, 400., 100., &mut cache, |id, ticket| records.push((id, ticket)));
+    assert_eq!(records.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["duplicate", "visible", "near", "next"]);
+    assert_eq!(records.len(), WORKERS);
+    for row in 0..1200 {
+        request_tiles(&strips, row as f32, 100., &mut cache, |_, _| panic!("extra work"));
+    }
+    let (key, ticket) = records.pop().unwrap();
+    assert!(cache.finish(&key, ticket, None));
+    request_tiles(&strips, 0., 100., &mut cache, |id, ticket| records.push((id, ticket)));
+    assert_eq!(records.last().unwrap().0, "far");
+    strips.clear();
+    for (key, ticket) in records {
+        assert!(cache.finish(&key, ticket, None));
+    }
+    request_tiles(&strips, 0., 100., &mut cache, |_, _| panic!("menu closed"));
+    assert!(cache.next_load().is_none() && cache.available());
+}
+
 struct Body {
+    start_icons: BTreeMap<i32, StartIcons>,
+    rows: Rows,
     clip: ContainerVisual,
     scroller: ContainerVisual,
     strips: BTreeMap<i32, Layer>,
@@ -54,6 +200,7 @@ struct Body {
     focus: Option<Frame>,
     caret: Option<Caret>,
     thumb: SpriteVisual,
+    direct: bool,
     area: Rect,
     total: f32,
     scroll: f32,
@@ -61,7 +208,7 @@ struct Body {
 }
 
 impl Body {
-    fn new(cx: &Cx, host: &ContainerVisual, area: Rect, total: f32) -> Result<Body> {
+    fn new(cx: &Cx, host: &ContainerVisual, area: Rect, total: f32, direct: bool) -> Result<Body> {
         let c = &cx.gfx.compositor;
         let k = cx.scale;
         let a = px(area, k);
@@ -75,52 +222,105 @@ impl Body {
         scroller.Children()?.InsertAtTop(&hover.visual)?;
         let thumb = c.CreateSpriteVisual()?;
         thumb.SetBrush(&c.CreateColorBrushWithColor(smooth_compose::glass::ui_color(cx.st.pal.faint))?)?;
-        thumb.SetOpacity(0.0)?;
+        // A persistent indicator makes short settings windows discoverable.
+        thumb.SetOpacity(if direct && total > area.h { 0.72 } else { 0.0 })?;
         clip.Children()?.InsertAtTop(&thumb)?;
         host.Children()?.InsertAtTop(&clip)?;
-        Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, area, total, scroll: 0.0, out: Out::default() })
+        Ok(Body {
+            start_icons: BTreeMap::new(),
+            rows: Rows::default(),
+            clip,
+            scroller,
+            strips: BTreeMap::new(),
+            hover,
+            ring: None,
+            focus: None,
+            caret: None,
+            thumb,
+            direct,
+            area,
+            total,
+            scroll: 0.0,
+            out: Out::default(),
+        })
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
-        let last = ((self.total / TILE).ceil() as i32 - 1).max(0);
-        let from = (((self.scroll - TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
-        let to = (((self.scroll + self.area.h + TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
+        let start = matches!(w, What::Start);
+        let tile = if start { START_TILE } else { TILE };
+        let (from, to) = strip_span(self.total, self.scroll, self.area.h, tile);
+        // Most touchpad deltas stay within the tiles already in the compositor.
+        if !again && (from..=to).all(|i| self.strips.contains_key(&i)) {
+            return Ok(());
+        }
         let kids = self.scroller.Children()?;
-        self.strips.retain(|i, l| {
-            let keep = (from - !again as i32..=to + !again as i32).contains(i);
-            if !keep {
-                let _ = kids.Remove(&l.visual);
+        // Keep one neighbour for a quick reversal. Reuse distant tiles,
+        // including their composition brushes, for newly exposed rows.
+        let mut spare = Vec::new();
+        let keep = from - !again as i32..=to + !again as i32;
+        let stale: Vec<_> = self.strips.keys().copied().filter(|i| !keep.contains(i)).collect();
+        for key in stale {
+            if let Some(l) = self.strips.remove(&key) {
+                if start && !again {
+                    spare.push(l);
+                } else {
+                    kids.Remove(&l.visual)?;
+                }
             }
-            keep
-        });
+        }
+        self.start_icons.retain(|i, _| self.strips.contains_key(i));
+        let mut reuse_targets = !again && !self.out.spots.is_empty();
         for i in from..=to {
             if self.strips.contains_key(&i) && !again {
                 continue;
             }
-            let y = i as f32 * TILE;
-            let h = TILE.min(self.total - y).max(1.0);
+            let y = i as f32 * tile;
+            let h = if start { tile } else { tile.min(self.total - y).max(1.0) };
             let fresh = !self.strips.contains_key(&i);
+            let recycled = fresh && !spare.is_empty();
             if fresh {
-                self.strips.insert(i, cx.gfx.layer()?);
+                let layer = match spare.pop() {
+                    Some(l) => l,
+                    None => cx.gfx.layer()?,
+                };
+                self.strips.insert(i, layer);
             }
             let l = &self.strips[&i];
             let out = &mut self.out;
+            let mut pictures = vec![];
             l.paint(self.area.w, h, k, |p| {
                 p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
                     let mut ui = Ui::new(p, cx.st, cx.ctx);
-                    views::body(&mut ui, w);
-                    *out = ui.out;
+                    if reuse_targets && views::body_pixels(&mut ui, w) {
+                        pictures = ui.out.start_icons;
+                    } else {
+                        views::body(&mut ui, w);
+                        pictures = std::mem::take(&mut ui.out.start_icons);
+                        self.rows = Rows::for_spots(&ui.out.spots);
+                        *out = ui.out;
+                        reuse_targets = true;
+                    }
                 })
             })?;
+            if matches!(w, What::Start) {
+                self.start_icons.insert(i, pictures);
+            }
             if fresh {
                 let top = (y * k).round();
                 l.visual.SetOffset(Vector3 { X: 0.0, Y: top, Z: 0.0 })?;
+                if recycled {
+                    smooth_compose::parts::move_soft_edges(l, top)?;
+                    continue;
+                }
                 if self.limit() > 0.0 {
-                    let fade = if matches!(w, What::Start) { 6.0 } else { 26.0 };
+                    let fade = if matches!(w, What::Start | What::Windows(_) | What::Menu(_)) { 6.0 } else { 26.0 };
                     soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, self.total * k, fade * k)?;
                 }
                 kids.InsertAtBottom(&l.visual)?;
             }
+        }
+        for l in spare {
+            kids.Remove(&l.visual)?;
         }
         match self.out.ring {
             Some((r, q)) => {
@@ -153,6 +353,25 @@ impl Body {
         }
         Ok(())
     }
+    // The icon loader replies in batches. A replacement in a different
+    // window or a failed lookup must not repaint the entire app catalogue.
+    fn update_start_icons(&mut self, cx: &Cx) -> Result<()> {
+        for (&i, displayed) in &mut self.start_icons {
+            if !displayed.iter_mut().any(|tile| tile.refresh(cx.st)) {
+                continue;
+            }
+            let y = i as f32 * START_TILE;
+            self.strips[&i].paint(self.area.w, START_TILE, cx.scale, |p| {
+                p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
+                    let mut ui = Ui::new(p, cx.st, cx.ctx);
+                    views::start::grid(&mut ui, true);
+                    *displayed = ui.out.start_icons;
+                })
+            })?;
+        }
+        Ok(())
+    }
+
     /// Scroll no further than it takes to see all of `r`.
     fn show(&mut self, cx: &Cx, w: &What, r: Rect) -> Result<()> {
         let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
@@ -171,23 +390,44 @@ impl Body {
     fn limit(&self) -> f32 {
         (self.total - self.area.h).max(0.0)
     }
+    // Precision touchpads already supply a continuous sequence of deltas.
+    // Avoid starting an animation (even a one-millisecond one) per axis per event.
+    fn offset(&self, v: &impl Interface, x: f32, y: f32, spring: Option<Spring>) -> Result<()> {
+        if self.direct {
+            v.cast::<Visual>()?.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })
+        } else {
+            glide(v, x, y, spring)
+        }
+    }
+
+    fn thumb_rect(&self) -> Rect {
+        let h = (self.area.h * self.area.h / self.total.max(1.0)).max(24.0).min(self.area.h);
+        let y = (self.area.h - h) * self.scroll / self.limit().max(1.0);
+        rect(self.area.w - 5.0, y, 3.0, h)
+    }
+
     /// Put the mark on the right edge where the scrolling has got to.
     fn mark(&self, k: f32, spring: Option<Spring>) -> Result<()> {
-        let h = (self.area.h * self.area.h / self.total.max(1.0)).max(24.0);
-        let y = (self.area.h - h) * self.scroll / self.limit().max(1.0);
-        self.thumb.SetSize(Vector2 { X: (3.0 * k).round(), Y: h * k })?;
-        glide(&self.thumb, ((self.area.w - 4.0) * k).round(), y * k, spring)
+        let r = self.thumb_rect();
+        self.offset(&self.thumb, (r.x * k).round(), r.y * k, spring)
     }
     fn go(&mut self, cx: &Cx, w: &What, to: f32, spring: Option<Spring>) -> Result<()> {
         let to = to.clamp(0.0, self.limit());
         if to == self.scroll {
             return Ok(());
         }
+        let before = self.scroll;
         self.scroll = to;
+        if self.direct && !moves_pixels(before, to, cx.scale) && to > 0.0 && to < self.limit() {
+            return Ok(());
+        }
         self.paint(cx, w, false)?;
-        glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
+        self.offset(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
         // Show for a moment where we are.
         self.mark(cx.scale, spring)?;
+        if self.direct {
+            return Ok(());
+        }
         let a = cx.gfx.compositor.CreateScalarKeyFrameAnimation()?;
         for (t, v) in [(0.1, 1.0), (0.6, 1.0), (1.0, 0.0)] {
             a.InsertKeyFrame(t, v)?;
@@ -199,7 +439,7 @@ impl Body {
     fn resume(&mut self, cx: &Cx, w: &What, at: f32) -> Result<()> {
         self.scroll = at.clamp(0.0, self.limit());
         self.paint(cx, w, false)?;
-        glide(&self.scroller, 0.0, -(self.scroll * cx.scale).round(), None)?;
+        self.offset(&self.scroller, 0.0, -(self.scroll * cx.scale).round(), None)?;
         self.mark(cx.scale, None)
     }
 }
@@ -211,6 +451,7 @@ struct Live {
     pic: Option<(ContainerVisual, Layer)>,
     // Independent of the layout, magnification and click animations.
     lift: Option<ContainerVisual>,
+    pivot_y: f32,
     dot: Option<Frame>,
 }
 
@@ -227,6 +468,25 @@ pub enum Poke {
 /// How far a hop goes when something opens, and when it only comes to the front.
 pub const LEAP: f32 = 7.0;
 const STEP: f32 = 6.0;
+
+// Only Jump uses the edge for squash and stretch. Lift moves via Offset.Y,
+// so its press and release should scale around the same point as hover.
+fn icon_pivot(height: f32, edge: Edge, effect: IconEffect, mark: bool) -> f32 {
+    if mark || effect != IconEffect::Jump {
+        height * 0.5
+    } else if edge == Edge::Bottom {
+        height
+    } else {
+        0.0
+    }
+}
+
+fn activation(effect: IconEffect, poke: Poke) -> Poke {
+    match (effect, poke) {
+        (IconEffect::Pulse, Poke::Hop(_) | Poke::Dip) => Poke::Select,
+        _ => poke,
+    }
+}
 
 /// One content of the glass. Another panel is a new page fading in; another list under the
 /// same chrome keeps this page and cross-fades only the list.
@@ -321,8 +581,15 @@ impl Page {
         match self.out.body {
             Some((area, total)) => {
                 if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
+                    let restore = swap || self.body.is_none();
                     let was = self.body.take();
-                    let mut b = Body::new(cx, &self.root, area, total)?;
+                    let mut b = Body::new(
+                        cx,
+                        &self.root,
+                        area,
+                        total,
+                        matches!(w, What::Settings(_) | What::Start | What::Windows(_) | What::Home | What::Quick(_) | What::Widget(_) | What::Weather | What::Menu(_)),
+                    )?;
                     if swap {
                         b.scroll = 0.0;
                         fade(&b.clip, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
@@ -332,9 +599,22 @@ impl Page {
                     } else if let Some(old) = was {
                         self.drop_part(&old.clip);
                         b.scroll = old.scroll.clamp(0.0, b.limit());
-                        glide(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
+                        b.offset(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
+                    }
+                    // Restore before painting the first visible strips, avoiding
+                    // a flash at the top after navigation or a search jump.
+                    if let What::Settings(page) = w {
+                        if restore {
+                            if let Some(y) = cx.st.settings.offsets.get(page) {
+                                b.scroll = y.clamp(0.0, b.limit());
+                                b.offset(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
+                            }
+                        }
                     }
                     // It must be in its place before it is seen for the first time.
+                    // Thumb dimensions are constant until this body is rebuilt.
+                    let r = b.thumb_rect();
+                    b.thumb.SetSize(Vector2 { X: (r.w * k).round(), Y: r.h * k })?;
                     b.mark(k, None)?;
                     self.body = Some(b);
                 }
@@ -449,7 +729,7 @@ impl Page {
             let r = px(s.r, k);
             let was = old.remove(&s.key);
             let fresh = was.is_none();
-            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, lift: None, dot: None });
+            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, lift: None, pivot_y: 0.0, dot: None });
             let q = r.h / 2.0;
             match &s.draw {
                 Drawn::Dot(col) => {
@@ -491,15 +771,17 @@ impl Page {
                         l.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
                         holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
                     }
-                    if fresh {
-                        // It stands on the edge of the screen; the mark turns around its middle.
-                        let ground = if s.draw == Drawn::Mark { r.h / 2.0 } else { self.ground(cx, r.h) };
-                        l.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: ground, Z: 0.0 })?;
+                    // An effect can change without loading a new bitmap.
+                    let pivot = icon_pivot(r.h, cx.st.cfg.bar.edge, cx.st.cfg.bar.icon_effect, s.draw == Drawn::Mark);
+                    if fresh || changed || live.pivot_y != pivot {
+                        l.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: pivot, Z: 0.0 })?;
+                        live.pivot_y = pivot;
                     }
-                    if fresh && s.magnify {
-                        holder.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: self.ground(cx, r.h), Z: 0.0 })?;
+                    if (fresh || changed) && s.magnify {
+                        holder.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
                         if cx.st.cfg.bar.magnify && !cx.motion.reduced {
-                            cx.lens.attach(&holder.cast()?, 92.0 * k, GROWTH)?;
+                            let reach = cx.st.cfg.bar.slot_width() * 1.45;
+                            cx.lens.attach(&holder.cast()?, reach * k)?;
                         }
                     }
                     if self.held.as_deref() != Some(&s.key) {
@@ -541,22 +823,13 @@ impl Page {
         Ok(())
     }
 
-    /// The side of a picture that is towards the edge of the screen.
-    fn ground(&self, cx: &Cx, h: f32) -> f32 {
-        if cx.st.cfg.bar.edge == Edge::Bottom {
-            h
-        } else {
-            0.0
-        }
-    }
     /// Let a picture feel what happened to it.
     pub fn poke(&self, cx: &Cx, key: &str, p: Poke) -> Result<()> {
         let Some((_, l)) = self.sprites.get(key).and_then(|l| l.pic.as_ref()) else { return Ok(()) };
         let up = if cx.st.cfg.bar.edge == Edge::Bottom { cx.scale } else { -cx.scale };
         let v: Visual = l.visual.cast()?;
-        use smooth_core::config::IconEffect;
         let effect = cx.st.cfg.bar.icon_effect;
-        match p {
+        match activation(effect, p) {
             _ if cx.motion.reduced || effect == IconEffect::Off => Ok(()),
             Poke::Select => match effect {
                 IconEffect::Off => Ok(()),
@@ -570,19 +843,6 @@ impl Page {
             Poke::Hop(high) => play::hop(&v, high * up, cx.motion.hop().mul_f32((high / LEAP).sqrt().min(1.0))),
             Poke::Dip => play::dip(&v, 3.0 * up, cx.motion.bounce()),
         }
-    }
-    /// The pictures come out one after another, starting at the pointer. `x` is where that is on the page.
-    pub fn emerge(&self, cx: &Cx, x: f32, after: Duration) -> Result<()> {
-        let down = if cx.st.cfg.bar.edge == Edge::Bottom { 7.0 } else { -7.0 } * cx.scale;
-        for l in self.sprites.values().filter(|l| l.sprite.magnify) {
-            let Some((_, p)) = &l.pic else { continue };
-            let far = (l.sprite.r.cx() - x).abs();
-            let after = after + cx.motion.wave(far * 2.2);
-            let on = cx.motion.emerge((1.0 - far / 400.0).max(0.0));
-            go(&p.visual, h!("Offset.Y"), on.map(|_| down), 0.0, on, after)?;
-            scale(&p.visual, on.map(|_| 0.91), 1.0, on, after)?;
-        }
-        Ok(())
     }
     /// The mark lies on its side while Start is open.
     pub fn turn(&mut self, cx: &Cx, on: bool) -> Result<()> {
@@ -634,7 +894,7 @@ impl Page {
     pub fn hit(&self, x: f32, y: f32) -> Option<Place> {
         if let Some(b) = self.body.as_ref().filter(|b| b.area.contains(x, y)) {
             let (bx, by) = (x - b.area.x, y - b.area.y + b.scroll);
-            return b.out.spots.iter().rposition(|s| s.r.contains(bx, by)).map(Place::Body);
+            return b.rows.hit(&b.out.spots, bx, by).map(Place::Body);
         }
         self.out.spots.iter().rposition(|s| s.r.contains(x, y)).map(Place::Chrome)
     }
@@ -658,10 +918,20 @@ impl Page {
     }
     /// All places in reading order: what is above the scrolled part, the part itself, the rest.
     pub fn order(&self) -> Vec<Place> {
-        let chrome = (0..self.out.spots.len()).map(Place::Chrome);
-        let Some(b) = &self.body else { return chrome.collect() };
-        let (top, bottom): (Vec<_>, Vec<_>) = chrome.partition(|p| matches!(p, Place::Chrome(i) if self.out.spots[*i].r.y < b.area.y));
-        top.into_iter().chain((0..b.out.spots.len()).map(Place::Body)).chain(bottom).collect()
+        self.reading_order().collect()
+    }
+    /// Accessibility snapshots and lookups do not need an allocated copy
+    /// of the order (and typically repeat it for every live update).
+    pub fn reading_order(&self) -> impl Iterator<Item = Place> + '_ {
+        let chrome = 0..self.out.spots.len();
+        let top = self.body.as_ref().map_or(f32::INFINITY, |b| b.area.y);
+        let rows = self.body.as_ref().map_or(0, |b| b.out.spots.len());
+        chrome
+            .clone()
+            .filter(move |&i| self.out.spots[i].r.y < top)
+            .map(Place::Chrome)
+            .chain((0..rows).map(Place::Body))
+            .chain(chrome.filter(move |&i| self.out.spots[i].r.y >= top).map(Place::Chrome))
     }
     /// The place of a field's text on the page and the size of its letters.
     pub fn edit(&self, f: Field) -> Option<(Rect, f32)> {
@@ -683,7 +953,9 @@ impl Page {
         let k = cx.scale;
         let key = p.and_then(|p| self.spot(p)?.pic.as_ref()).filter(|key| !cx.motion.reduced && self.held.as_ref() != Some(key) && self.sprites.get(*key).is_some_and(|s| s.lift.is_some()));
         if key != self.raised.as_ref() {
-            let dy = cx.st.cfg.bar.hover_lift as f32 * k * if cx.st.cfg.bar.edge == Edge::Bottom { -1.0 } else { 1.0 };
+            // The zoom transform also scales the child offset.
+            let zoom = cx.st.cfg.bar.growth();
+            let dy = crate::views::bar::lift(self.size.h / k, &cx.st.cfg.bar) * k / zoom * if cx.st.cfg.bar.edge == Edge::Bottom { -1.0 } else { 1.0 };
             for (id, y) in [(self.raised.as_ref(), 0.0), (key, dy.round())] {
                 if let Some(lift) = id.and_then(|id| self.sprites.get(id)?.lift.as_ref()) {
                     go(lift, h!("Offset.Y"), None, y, cx.motion.follow(), Duration::ZERO)?;
@@ -732,13 +1004,20 @@ impl Page {
 
     /// The frame that shows where the keyboard is.
     pub fn focus(&mut self, cx: &Cx, w: &What, p: Option<Place>) -> Result<()> {
-        if let Some(f) = &self.focus {
-            f.hide(Duration::ZERO)?;
+        let target = p.and_then(|p| self.spot(p).map(|s| (p, s.r, s.glow.unwrap_or(10.0))));
+        // Leave the active frame in place during telemetry and icon updates.
+        // Frame::go skips an identical rectangle without restarting the fade.
+        if !matches!(target, Some((Place::Chrome(_), _, _))) {
+            if let Some(f) = &self.focus {
+                f.hide(Duration::ZERO)?;
+            }
         }
-        if let Some(f) = self.body.as_ref().and_then(|b| b.focus.as_ref()) {
-            f.hide(Duration::ZERO)?;
+        if !matches!(target, Some((Place::Body(_), _, _))) {
+            if let Some(f) = self.body.as_ref().and_then(|b| b.focus.as_ref()) {
+                f.hide(Duration::ZERO)?;
+            }
         }
-        let Some((p, r, q)) = p.and_then(|p| self.spot(p).map(|s| (p, s.r, s.glow.unwrap_or(10.0)))) else { return Ok(()) };
+        let Some((p, r, q)) = target else { return Ok(()) };
         let k = cx.scale;
         let make = |w: f32, h: f32| Frame::new(cx.gfx, (w, h), (2.0 * k).round(), cx.st.pal.text);
         match p {
@@ -765,16 +1044,116 @@ impl Page {
 
     /// Bring what is selected in the scrolled part into view.
     pub fn reveal(&mut self, cx: &Cx, w: &What) -> Result<()> {
-        match self.body.as_mut().and_then(|b| Some((b.out.ring?.0, b))) {
+        match self.body.as_mut().and_then(|b| Some((b.out.reveal_to.or_else(|| b.out.ring.map(|x| x.0))?, b))) {
             Some((r, b)) => b.show(cx, w, r),
             None => Ok(()),
         }
     }
+    /// Map the pointer to the row as painted, including the scroll offset.
+    /// No target outside the enabled rows. Edge scrolling is bounded by the
+    /// first/last draggable row, not the end of the entire settings page.
+    pub fn start_target(&self, x: f32, y: f32) -> Option<(usize, f32)> {
+        self.tile_target(x, y, |s| s.drag.is_some())
+    }
+    pub fn quick_target(&self, x: f32, y: f32) -> Option<(usize, f32)> {
+        use crate::state::{Act, Menu};
+        self.tile_target(x, y, |s| matches!(s.act, Act::Open(What::Menu(Menu::EditQuick(Some(_))))))
+    }
+    fn tile_target(&self, x: f32, y: f32, eligible: fn(&Spot) -> bool) -> Option<(usize, f32)> {
+        let b = self.body.as_ref().filter(|b| b.area.contains(x, y))?;
+        let (x, y) = (x - b.area.x, y - b.area.y + b.scroll);
+        let tiles = b.out.spots.iter().filter(|s| eligible(s));
+        let first = tiles.clone().next()?.r;
+        let last = tiles.clone().next_back()?.r;
+        if y < first.y - 4.0 || y > last.bottom() + 4.0 {
+            return None;
+        }
+        let (index, _) = tiles.enumerate().min_by(|(_, a), (_, b)| {
+            let distance = |q: Rect| (q.cy() - y).abs() * 1000.0 + (q.cx() - x).abs();
+            distance(a.r).total_cmp(&distance(b.r))
+        })?;
+        let bottom = b.scroll + b.area.h;
+        let by = if y - b.scroll < 22.0 {
+            (first.y - b.scroll - 4.0).clamp(-10.0, 0.0)
+        } else if bottom - y < 22.0 {
+            (last.bottom() - bottom + 4.0).clamp(0.0, 10.0)
+        } else {
+            0.0
+        };
+        Some((index, by))
+    }
+
+    pub fn widget_target(&self, x: f32, y: f32) -> Option<(usize, f32)> {
+        let b = self.body.as_ref().filter(|b| b.direct && b.area.contains(x, y))?;
+        let (x, y) = (x - b.area.x, y - b.area.y + b.scroll);
+        let rows = b.out.spots.iter().filter(|s| s.widget.is_some());
+        let first = rows.clone().next()?.r;
+        let last = rows.clone().next_back()?.r;
+        if x < first.x || x > first.right() || y < first.y - 2.0 || y > last.bottom() + 2.0 {
+            return None;
+        }
+        let (index, _) = rows.enumerate().min_by(|(_, a), (_, b)| (a.r.cy() - y).abs().total_cmp(&(b.r.cy() - y).abs()))?;
+        let bottom = b.scroll + b.area.h;
+        let delta = if y - b.scroll < 22.0 {
+            (first.y - b.scroll).clamp(-8.0, 0.0)
+        } else if bottom - y < 22.0 {
+            (last.bottom() - bottom).clamp(0.0, 8.0)
+        } else {
+            0.0
+        };
+        Some((index, delta))
+    }
+
+    pub fn scrollbar(&self) -> Option<(Rect, Rect)> {
+        let b = self.body.as_ref().filter(|b| b.direct && b.limit() > 0.0)?;
+        let a = b.area;
+        let thumb = b.thumb_rect().offset(a.x, a.y);
+        Some((rect(a.right() - 10.0, a.y, 14.0, a.h), thumb))
+    }
+
+    pub fn drag_scrollbar(&mut self, cx: &Cx, w: &What, top: f32) -> Result<()> {
+        if let Some(b) = self.body.as_mut().filter(|b| b.direct) {
+            let travel = b.area.h - b.thumb_rect().h;
+            if travel > 0.0 {
+                b.go(cx, w, (top - b.area.y) / travel * b.limit(), None)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn scroll_top(&self) -> f32 {
+        self.body.as_ref().map_or(0.0, |b| b.scroll)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_position(&self) -> (f32, f32, f32) {
+        let b = self.body.as_ref().unwrap();
+        (b.scroll, b.limit(), -b.scroller.Offset().unwrap().Y)
+    }
+
+    pub fn request_start_icons(&self, cache: &mut crate::icon_cache::IconCache, issue: impl FnMut(String, u64)) {
+        if let Some(body) = &self.body {
+            request_tiles(&body.start_icons, body.scroll, body.area.h, cache, issue);
+        }
+    }
+
+    pub fn start_pictures(&mut self, cx: &Cx) -> Result<()> {
+        if let Some(body) = &mut self.body {
+            body.update_start_icons(cx)?;
+        }
+        Ok(())
+    }
+
     /// Returns whether there was anything to scroll. The pointer may be anywhere on the page.
     pub fn scroll(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
         let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
         match self.body.as_mut().filter(|b| b.limit() > 0.0) {
-            Some(b) => b.go(cx, w, b.scroll + by, spring).map(|_| true),
+            Some(b) => {
+                // Wheel units are 1/120 of a notch. Preserve exact half-pixel
+                // boundaries at fractional DPI across long runs of tiny deltas.
+                let at = if b.direct { direct_offset(b.scroll, by) } else { b.scroll + by };
+                b.go(cx, w, at, spring).map(|_| true)
+            }
             None => Ok(false),
         }
     }
@@ -815,22 +1194,44 @@ impl Surface {
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
         let glass = Glass::new(cx.gfx, overlay)?;
-        if matches!(what, What::Menu(_)) {
-            glass.over()?;
-        }
-        glass.style(style, &cx.st.pal)?;
+        Self::apply_material(&glass, cx, style, what)?;
         glass.set_anchor(anchor.0, anchor.1)?;
-        let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
+        let mut s = Surface { what: what.clone(), key: views::key(cx.st, cx.ctx.monitor, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
         s.page.paint(cx, &s.glass, what, r, false)?;
         Ok(s)
     }
+    fn apply_material(glass: &Glass, cx: &Cx, style: &GlassStyle, what: &What) -> Result<()> {
+        let cfg = &cx.st.cfg;
+        if let What::Island(i) = what {
+            Self::module_style(glass, cx.st, style, *i)
+        } else {
+            // Menus and flyouts do not sample the desktop or other glass.
+            let palette = crate::material::surface(cx.st, false, cfg.look.tint, None);
+            glass.style(&GlassStyle::new(smooth_compose::Backdrop::Solid, cx.scale), &palette)
+        }
+    }
+
+    pub fn module_style(glass: &Glass, st: &State, style: &GlassStyle, i: smooth_core::config::Island) -> Result<()> {
+        let cfg = &st.cfg;
+        let density = cfg.bar.tint_for(i, cfg.look.tint);
+        let palette = crate::material::surface(st, true, density, style.tint_rgb);
+        if matches!(style.backdrop, smooth_compose::Backdrop::Live) {
+            glass.style(&style.with_blur(cfg.bar.blur_for(i)), &palette)
+        } else {
+            glass.style(style, &palette)
+        }
+    }
+
+    pub fn material(&self, cx: &Cx, style: &GlassStyle, what: &What) -> Result<()> {
+        Self::apply_material(&self.glass, cx, style, what)
+    }
     fn shape(&self, cx: &Cx, r: Rect) -> Shape {
-        Shape { rect: px(r, cx.scale), radius: views::radius(&self.what, r.h) * cx.scale }
+        Shape { rect: px(r, cx.scale), radius: views::radius(&self.what, r.h, &cx.st.cfg.bar) * cx.scale }
     }
     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
     pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
-        let key = views::key(cx.st, what);
+        let key = views::key(cx.st, cx.ctx.monitor, what);
         let mut change = views::change(&self.key, &key);
         let other = self.what != *what;
         if change == views::Change::InPlace && other && !views::flows(&self.what, what) {
@@ -871,6 +1272,15 @@ impl Surface {
             let was = std::mem::replace(&mut self.page, next);
             was.leave(out)?;
             self.old.push((was, Instant::now() + out));
+        } else if !sized
+            && !other
+            && matches!(what, What::Start)
+            && !views::start::searching(cx.st)
+            && !cx.st.cfg.search.recent
+            && dirty & views::topics(what) == views::topic::ICONS
+            && self.page.body.is_some()
+        {
+            self.page.start_pictures(cx)?;
         } else if sized || other || dirty & views::topics(what) != 0 {
             self.page.paint(cx, &self.glass, what, r, false)?;
         }
@@ -879,7 +1289,7 @@ impl Surface {
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
-        self.glass.style(style, &cx.st.pal)?;
+        self.material(cx, style, &self.what)?;
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }
@@ -906,5 +1316,41 @@ impl Surface {
         let a = self.glass.tick(now).ok().flatten();
         let b = self.page.tick(now);
         self.old.iter().map(|o| o.1).chain(a).chain(b).min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pulse_keeps_the_icon_center_through_click_launch_and_minimize() {
+        for edge in [Edge::Top, Edge::Bottom] {
+            for h in [25.0, 37.0, 48.0] {
+                let pivot = icon_pivot(h, edge, IconEffect::Pulse, false);
+                for scale in [0.86, 0.92, 1.13, 1.0] {
+                    assert_eq!(pivot + (h * 0.5 - pivot) * scale, h * 0.5);
+                }
+            }
+        }
+        for event in [Poke::Select, Poke::Hop(LEAP), Poke::Dip] {
+            assert_eq!(activation(IconEffect::Pulse, event), Poke::Select);
+        }
+        for press in [Poke::Down, Poke::Up] {
+            assert_eq!(activation(IconEffect::Pulse, press), press);
+        }
+    }
+
+    #[test]
+    fn explicit_motion_keeps_its_anchor_and_launch_effect() {
+        for effect in [IconEffect::Lift, IconEffect::Jump] {
+            let jumps = effect == IconEffect::Jump;
+            assert_eq!(icon_pivot(40.0, Edge::Bottom, effect, false), if jumps { 40.0 } else { 20.0 });
+            assert_eq!(icon_pivot(40.0, Edge::Top, effect, false), if jumps { 0.0 } else { 20.0 });
+            assert_eq!(icon_pivot(40.0, Edge::Bottom, effect, true), 20.0);
+            for event in [Poke::Select, Poke::Hop(LEAP), Poke::Dip] {
+                assert_eq!(activation(effect, event), event);
+            }
+        }
     }
 }

@@ -38,8 +38,12 @@ pub mod g {
     pub const LEFT: char = '\u{E76B}';
     pub const DOWN: char = '\u{E70D}';
     pub const UP: char = '\u{E70E}';
+    pub const UNDO: char = '\u{E7A7}';
+    pub const REDO: char = '\u{E7A6}';
     pub const BACK: char = '\u{E72B}';
-    pub const FOLDER: char = '\u{E8B7}';
+    pub const FOLDER: char = '\u{F12B}';
+    pub const FORWARD: char = '\u{E72A}';
+    pub const POINTER: char = '\u{E962}';
     pub const FILE: char = '\u{E8A5}';
     pub const GLOBE: char = '\u{E774}';
     pub const CALC: char = '\u{E8EF}';
@@ -67,6 +71,7 @@ pub mod g {
     pub const TEXT: char = '\u{E8D2}';
     pub const MORE: char = '\u{E712}';
     pub const LEAF: char = '\u{EC0A}';
+    pub const MIXER: char = '\u{E9E9}';
     pub const SPEED: char = '\u{EC4A}';
     pub const CODE: char = '\u{E943}';
     pub const HOME: char = '\u{E80F}';
@@ -114,8 +119,12 @@ pub struct Spot {
     pub value: f32,
     /// Shown in a bubble while hovering.
     pub tip: Option<String>,
+    /// Shift the hint from the hit box to the visible symbol (in DIPs).
+    pub tip_dx: f32,
     /// Can be dragged along the bar.
     pub drag: Option<String>,
+    /// A handle within a widget row. The rest of the row is still a toggle.
+    pub widget: Option<(smooth_core::config::Island, Rect)>,
     /// Something of the stash that can be dragged into other programs.
     pub take: Option<u64>,
     /// The sprite that gives way when this is pressed.
@@ -153,15 +162,65 @@ impl PartialEq for Drawn {
     }
 }
 
+/// Start keeps missing icons with their tiles. A fast swipe can discard a
+/// strip immediately, including requests that have not reached a worker yet.
+#[derive(Clone)]
+pub struct TileIcon {
+    pub id: String,
+    pub image: Option<Rc<Bitmap>>,
+    pub frame: Rect,
+    pub pending: Vec<String>,
+}
+impl TileIcon {
+    pub fn new(st: &State, id: &str, frame: Rect) -> Self {
+        let mut tile = Self { id: id.into(), image: None, frame, pending: Vec::new() };
+        tile.refresh(st);
+        tile
+    }
+
+    /// Even a failed lookup may make the next source eligible.
+    pub fn refresh(&mut self, st: &State) -> bool {
+        self.pending.clear();
+        let image = st.lookup_icon(&self.id, |path| self.pending.push(path.to_owned()));
+        let same = match (&self.image, &image) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.image = image;
+        !same
+    }
+}
+
+#[test]
+fn a_missing_start_icon_requests_its_alternative_without_polluting_the_global_queue() {
+    let mut st = State::new(Default::default(), smooth_platform::util::SystemLook::preview(true));
+    let custom = r"D:\Mock\icon.png";
+    st.cfg.bar.icons.insert("sample".into(), custom.into());
+    let mut icon = TileIcon::new(&st, "sample", rect(0., 0., 40., 40.));
+    assert_eq!(icon.pending, [custom, "sample"]);
+    st.icons.borrow_mut().insert("sample".into(), Some(Bitmap::new(1, 1, vec![14; 4])));
+    assert!(icon.refresh(&st));
+    assert_eq!(icon.pending, [custom]);
+    st.icons.borrow_mut().insert(custom.into(), Some(Bitmap::new(1, 1, vec![62; 4])));
+    assert!(icon.refresh(&st));
+    assert!(!icon.refresh(&st));
+    assert_eq!(icon.image.unwrap().bgra[0], 62);
+    assert!(icon.pending.is_empty() && st.wanted.borrow().is_empty());
+}
+
 /// Everything a view declares besides what it paints.
 #[derive(Default, Clone)]
 pub struct Out {
     pub spots: Vec<Spot>,
+    pub start_icons: Vec<TileIcon>,
     /// Where the scrolled part goes and how tall it is.
     pub body: Option<(Rect, f32)>,
     pub caret: Option<Rect>,
     /// The selection frame; it glides between places.
     pub ring: Option<(Rect, f32)>,
+    /// A form to reveal once, without drawing a keyboard selection around it.
+    pub reveal_to: Option<Rect>,
     pub sprites: Vec<Sprite>,
     pub wave: Option<(Rect, Color)>,
     pub thumbs: Vec<(isize, Rect)>,
@@ -257,7 +316,7 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// Give every tile the same first baseline, even if a neighbour needs two lines.
     pub fn app_label(&self, name: &str, r: Rect, size: f32) {
-        self.p.text(name, r, TextStyle { size, weight: 400, align: Align::Center, color: self.c.text, wrap: true });
+        self.p.app_label(name, r, size, self.c.text);
     }
     pub fn right(&self, s: &str, r: Rect, size: f32, weight: u16, color: Color) {
         self.p.text(s, r, Self::style(size, weight, color, Align::Right));
@@ -273,17 +332,22 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// Make an area clickable.
     pub fn spot(&mut self, r: Rect, label: &str, glow: f32, act: Act) -> &mut Spot {
+        self.owned_spot(r, label.to_owned(), glow, act)
+    }
+    pub fn owned_spot(&mut self, r: Rect, label: String, glow: f32, act: Act) -> &mut Spot {
         self.out.spots.push(Spot {
             r,
             act,
             alt: Act::None,
-            label: label.into(),
+            label,
             detail: String::new(),
             role: Role::Button,
             glow: Some(glow),
             value: 0.0,
             tip: None,
+            tip_dx: 0.0,
             drag: None,
+            widget: None,
             take: None,
             pic: None,
         });
@@ -325,6 +389,24 @@ impl<'a, 'p> Ui<'a, 'p> {
         let x = if on { t.right() - 12.0 } else { t.x + 12.0 };
         self.p.circle(x, t.cy(), 8.5, if on { self.c.on_accent } else { self.c.dim });
     }
+    /// A compact settings slider with a full-height mouse target. Its endpoints
+    /// are the same half-height insets that input::slide uses.
+    pub fn adjust(&mut self, r: Rect, value: f32, label: &str, slide: Slide) {
+        let v = value.clamp(0.0, 1.0);
+        let width = (r.w - r.h).max(0.0);
+        let track = r.center(width, 4.0);
+        let x = track.x + width * v;
+        self.p.fill(track, 2.0, self.c.track);
+        if v > 0.0 {
+            self.p.fill(rect(track.x, track.y, width * v, 4.0), 2.0, self.c.accent);
+        }
+        self.p.fill(rect(x - 7.0, r.cy() - 7.0, 14.0, 14.0), 7.0, self.c.accent);
+        let spot = self.spot(r, label, 10.0, Act::Slide(slide));
+        spot.role = Role::Slider;
+        spot.glow = None;
+        spot.value = v;
+    }
+
     /// A thick slider with an icon inside.
     pub fn slider(&mut self, r: Rect, value: f32, glyph: Option<char>, label: &str, slide: Slide) {
         let v = value.clamp(0.0, 1.0);
@@ -375,12 +457,21 @@ impl<'a, 'p> Ui<'a, 'p> {
         let t = self.st.drafts.get(&f).unwrap_or(&empty);
         let on = self.st.field == Some(f);
         let secret = f == Field::WifiPassword;
-        let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
-        let shown = mask(t.text.clone());
+        // Keep clear text out of the paint and measurement paths.
+        let mask;
+        let shown = if secret {
+            mask = "•".repeat(t.len());
+            mask.as_str()
+        } else {
+            t.text.as_str()
+        };
         if shown.is_empty() {
             self.text(placeholder, a, size, 400, self.c.faint);
         }
-        let x = |at: usize| self.p.measure(&mask(t.before(at)), size, 400);
+        let x = |at: usize| {
+            let end = shown.char_indices().nth(at).map_or(shown.len(), |(end, _)| end);
+            self.p.measure(&shown[..end], size, 400)
+        };
         let caret = x(t.caret);
         let marked = t.selection();
         let marked = (marked.0 != marked.1).then(|| (x(marked.0), x(marked.1)));
@@ -392,7 +483,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             self.p.fill(rect(a.x + l - shift, a.cy() - size * 0.75, r - l, size * 1.5), 4.0, self.c.accent.alpha(0.35));
         }
         if !shown.is_empty() {
-            self.text(&shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, 400, self.c.text);
+            self.text(shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, 400, self.c.text);
         }
         self.p.unclip();
         if on {
@@ -460,7 +551,7 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
         // Four drops around a point.
         Drawn::Mark => {
             for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let s = r.h * 0.285;
+                let s = r.h * 0.375;
                 let q = rect(r.cx() + if dx < 0.0 { -s - 1.0 } else { 1.0 }, r.cy() + if dy < 0.0 { -s - 1.0 } else { 1.0 }, s, s);
                 p.fill(q, s * 0.38, if dx * dy > 0.0 { c.accent } else { c.accent.mix(c.text, 0.55) });
             }

@@ -1,6 +1,6 @@
 # Tests only the local ZIP built by package-win10.ps1. No Explorer replacement.
 [CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$Archive, [Parameter(Mandatory=$true)][string]$Executable)
+param([Parameter(Mandatory=$true)][string]$Archive, [Parameter(Mandatory=$true)][string]$Executable, [switch]$SoftwareOnly)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $root = (Get-Item -LiteralPath $PSScriptRoot).FullName
@@ -38,6 +38,21 @@ try {
     $version=(Get-Item -LiteralPath $app).VersionInfo.ProductVersion
     $identity=(& $app --version | Out-String).Trim()
     if ($LASTEXITCODE -or $identity -ne "Smooth Win10 $version" -or (Test-Path -LiteralPath $profilePath)) {throw 'Incorrect --version or early profile creation'}
+    if ($SoftwareOnly) {
+        # Use CPU rendering with a synthetic profile. Neither signal another
+        # instance nor launch the desktop replacement or recovery tests.
+        New-Item -ItemType Directory -Path $profilePath | Out-Null
+        $cfg = Join-Path $profilePath 'config.toml'
+        [IO.File]::WriteAllText($cfg, "[general]" + [char]10 + 'language = "pl"')
+        $hash=(Get-FileHash -LiteralPath $cfg).Hash
+        Test-PortableMode @('--check-graphics')
+        Test-PortableMode @('--render','start','preview.png','ru','local-only','hide-name','width=1280')
+        $preview=Get-Item -LiteralPath (Join-Path $work 'preview.png')
+        if ($preview.Length -lt 256 -or $preview.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Invalid software preview'}
+        if ((Get-FileHash -LiteralPath $cfg).Hash -ne $hash -or (Test-Path -LiteralPath "$work\.data") -or (Test-Path -LiteralPath $env:SMOOTH_HOME) -or (Test-Path -LiteralPath "$profilePath\win10-session.txt")) {throw 'Software check modified the profile or created session state'}
+        Write-Host 'Archive, version, Unicode path, profile isolation and CPU rendering verified.'
+        return
+    }
     [IO.File]::WriteAllText($profilePath, 'Occupied')
     Test-PortableMode @('--try','--test-timeout=5') 5
     if ([IO.File]::ReadAllText($profilePath) -ne 'Occupied') {throw 'Existing file was changed'}

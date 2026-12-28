@@ -1,0 +1,63 @@
+{
+  "smooth_style": 1,
+  "style": {
+    "skin": {
+      "theme": "light",
+      "glass": "live",
+      "tint": 0.7,
+      "tone": 0,
+      "outline": true,
+      "accent": "#ededed"
+    },
+    "animations": true,
+    "style": "calm",
+    "speed": "normal",
+    "marquee": true,
+    "album_colour": false,
+    "order": [
+      "pill",
+      "apps",
+      "status"
+    ],
+    "hidden_modules": [],
+    "compact_widgets": false,
+    "icon_size": 28,
+    "slot": 48,
+    "edge_gap": 16,
+    "side_gap": 16,
+    "show_date": true,
+    "show_volume": false,
+    "show_language": true,
+    "battery_text": "inside",
+    "show_media": false,
+    "disk": "free",
+    "labels": true,
+    "indicator": "dot",
+    "highlight_active": false,
+    "magnify": true,
+    "hover_lift": 0,
+    "icon_effect": "pulse",
+    "animate_launch": true,
+    "motion": {
+      "show": {
+        "effect": "dock",
+        "duration_ms": 320,
+        "delay_ms": 0
+      },
+      "hide": {
+        "effect": "dock",
+        "duration_ms": 220,
+        "delay_ms": 0
+      }
+    },
+    "module_motion": {},
+    "edge_indicator": true,
+    "edge_depth": 2,
+    "edge_dwell_ms": 100,
+    "leave_delay_ms": 450,
+    "blur": 40,
+    "module_glass": {},
+    "corner_radius": 10,
+    "hover_zoom": 12
+  }
+}

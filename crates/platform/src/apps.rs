@@ -56,6 +56,12 @@ fn own_targets(v: Vec<(App, bool)>) -> Vec<App> {
         .collect()
 }
 
+fn is_resource(app: &App) -> bool {
+    let t = app.target.to_ascii_lowercase();
+    let id = app.id.to_ascii_lowercase();
+    ["https://", "http://"].iter().any(|p| t.starts_with(p) || id.starts_with(p)) || [".url", ".chm", ".txt", ".pdf", ".html", ".htm", ".rtf"].iter().any(|e| t.ends_with(e) || id.ends_with(e))
+}
+
 /// Everything in the Start menu's app list.
 pub fn installed() -> Vec<App> {
     let read = || -> Result<Vec<(App, bool)>> {
@@ -66,15 +72,20 @@ pub fn installed() -> Vec<App> {
             loop {
                 let mut one = [None];
                 let mut n = 0;
-                if list.Next(&mut one, Some(&mut n)).is_err() || n == 0 {
+                list.Next(&mut one, Some(&mut n))?;
+                if n == 0 {
                     break;
                 }
                 let Some(i) = one[0].take() else { break };
-                let Ok(id) = i.GetDisplayName(SIGDN_PARENTRELATIVEPARSING) else { continue };
-                let Ok(name) = i.GetDisplayName(SIGDN_NORMALDISPLAY) else { continue };
+                // Release the first COM string even if the second call fails.
+                let Ok(id) = i.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).map(take) else { continue };
+                let Ok(name) = i.GetDisplayName(SIGDN_NORMALDISPLAY).map(take) else { continue };
+                if id.is_empty() || name.trim().is_empty() {
+                    continue;
+                }
                 let i = i.cast::<IShellItem2>().ok();
                 let get = |k| i.as_ref().map(|i| prop(i, k)).unwrap_or_default();
-                let mut a = App { id: take(id), name: take(name), target: get(&PKEY_Link_TargetParsingPath), ..Default::default() };
+                let mut a = App { id, name, target: get(&PKEY_Link_TargetParsingPath), ..Default::default() };
                 if a.id.contains('!') {
                     a.place = get(&PACKAGE_PLACE);
                     a.remove = removable(get(&PACKAGE_NAME));
@@ -84,12 +95,15 @@ pub fn installed() -> Vec<App> {
             Ok(out)
         }
     };
-    let mut v = own_targets(read().unwrap_or_default());
-    // Manuals and web links next to programs only get in the way.
-    v.retain(|a| {
-        let t = a.target.to_lowercase();
-        !(t.starts_with("http") || a.id.starts_with("http") || [".url", ".chm", ".txt", ".pdf", ".html", ".htm", ".rtf"].iter().any(|e| t.ends_with(e)))
-    });
+    let Ok(items) = read() else { return Vec::new() };
+    let mut v = own_targets(items);
+    // Keep every registered Start entry, including help, manuals and site
+    // shortcuts. Open them by shell ID only. A document isn't a window owner.
+    for a in &mut v {
+        if is_resource(a) {
+            a.target.clear();
+        }
+    }
     let entries = Entries::new(entries());
     let windows = std::env::var("SystemRoot").unwrap_or_default().to_lowercase() + "\\";
     for a in v.iter_mut().filter(|a| !a.id.contains('!')) {
@@ -104,8 +118,12 @@ pub fn installed() -> Vec<App> {
     }
     // AppsFolder may omit the shell itself on Windows 10. Keep folder
     // windows, search and the taskbar pin under a single stable ID.
-    if !v.iter().any(|app| app.id.eq_ignore_ascii_case(EXPLORER)) {
-        if let Some(target) = explorer_path() {
+    if let Some(target) = explorer_path() {
+        // AppsFolder may also return only a shell namespace for this entry.
+        if let Some(app) = v.iter_mut().find(|app| app.id.eq_ignore_ascii_case(EXPLORER)) {
+            app.id = EXPLORER.into();
+            app.target = target;
+        } else {
             v.push(App { id: EXPLORER.into(), name: smooth_core::i18n::tr("File Explorer").into(), target, ..Default::default() });
         }
     }
@@ -220,6 +238,15 @@ pub fn steam() -> Vec<App> {
         }
     }
     out
+}
+
+pub(crate) fn activate_document(id: &str, path: &str) -> bool {
+    unsafe fn open(id: &str, path: &str) -> Result<u32> {
+        let manager: IApplicationActivationManager = CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_ALL)?;
+        let files: IShellItemArray = SHCreateShellItemArrayFromShellItem(&item(path)?)?;
+        manager.ActivateForFile(&HSTRING::from(id), &files, w!("open"))
+    }
+    unsafe { open(id, path).is_ok() }
 }
 
 fn item(id: &str) -> Result<IShellItem> {
@@ -567,6 +594,14 @@ pub fn watch(post: Post<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resources_stay_registered_without_claiming_the_viewer() {
+        for t in ["https://example.test", "Manual.PDF", "Info.htm", "Help.CHM", "See.url"] {
+            let item = App { id: "published".into(), target: t.into(), ..Default::default() };
+            assert!(is_resource(&item));
+        }
+        assert!(!is_resource(&App { id: "httpclient".into(), target: r"D:\Apps\httpclient.exe".into(), ..Default::default() }));
+    }
     #[test]
     fn a_shortcut_with_arguments_does_not_own_the_program() {
         let a = |n: &str, t: &str| App { id: n.into(), name: n.into(), target: t.into(), ..Default::default() };

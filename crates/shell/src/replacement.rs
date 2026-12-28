@@ -1,10 +1,11 @@
 //! Optional, session-only replacement of the primary bottom taskbar.
-//! Never change Explorer's auto-hide preference, register an appbar, or replace its tray host.
+//! Explorer keeps its tray and auto-hide preferences. Optional extra space belongs to this session.
+mod area;
 use smooth_core::i18n::tr;
 use smooth_platform::{taskbar, util};
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command};
 use std::time::{Duration, Instant};
 use windows::core::{Error, Result};
@@ -55,8 +56,12 @@ struct Ticket {
 }
 
 impl Ticket {
+    fn identity(self) -> String {
+        format!("{} {} {}", self.owner, self.bar, self.explorer)
+    }
+
     fn record(self, probe: bool) -> Result<()> {
-        let data = format!("{} {} {}", self.owner, self.bar, self.explorer);
+        let data = self.identity();
         smooth_core::store::write_atomic(&marker(probe), data.as_bytes()).map_err(|_| err(tr("Could not save taskbar recovery data.")))
     }
 
@@ -67,7 +72,27 @@ impl Ticket {
     }
 
     fn read(probe: bool) -> Option<Self> {
-        Self::parse(&fs::read_to_string(marker(probe)).ok()?)
+        Self::from_file(&marker(probe))
+    }
+
+    fn from_file(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > 256 {
+            return None;
+        }
+        Self::parse(&fs::read_to_string(path).ok()?)
+    }
+
+    // Called with evidence from the running session or a matching companion
+    // file. Retire a torn record too, but never a different valid ticket.
+    fn clear(self, path: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else { return matches!(path.try_exists(), Ok(false)) };
+        if !meta.is_file() || meta.len() > 256 {
+            return false;
+        }
+        let Ok(bytes) = fs::read(path) else { return false };
+        let saved = std::str::from_utf8(&bytes).ok().and_then(Self::parse);
+        saved.is_none_or(|t| t == self) && (fs::remove_file(path).is_ok() || matches!(path.try_exists(), Ok(false)))
     }
 
     fn matches(self) -> bool {
@@ -88,30 +113,124 @@ fn primary(h: HWND) -> bool {
     }
 }
 
+// The watchdog outlives the parent. Neither a retained HWND nor a missing
+// file tells it whether the session was paused or released the work area.
+struct Flag(HANDLE);
+
+impl Flag {
+    fn acquire(name: &str, create: bool) -> Result<Self> {
+        let name = windows::core::HSTRING::from(name);
+        unsafe {
+            if !create {
+                return OpenEventW(SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE, false, &name).map(Self);
+            }
+            let flag = Self(CreateEventW(None, true, false, &name)?);
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                return Err(err(tr("Could not start the recovery process.")));
+            }
+            Ok(flag)
+        }
+    }
+
+    fn arm(&self) -> bool {
+        unsafe { SetEvent(self.0).is_ok() }
+    }
+
+    fn armed(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+
+    fn clear(&self) {
+        let _ = unsafe { ResetEvent(self.0) };
+    }
+}
+
+impl Drop for Flag {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+struct Recovery {
+    ticket: Ticket,
+    hidden: Flag,
+    expanded: Flag,
+}
+
+impl Recovery {
+    fn acquire(ticket: Ticket, create: bool) -> Result<Self> {
+        // Keep a successor from hiding this same Explorer window until the
+        // retiring watchdog is done. Both flags must belong to this session.
+        let key = format!(r"Local\SmoothWin10-Recovery-{}-{}", ticket.explorer, ticket.bar);
+        let hidden = Flag::acquire(&key, create)?;
+        let expanded = Flag::acquire(&format!("{key}-{}-area", ticket.owner), create)?;
+        Ok(Self { ticket, hidden, expanded })
+    }
+
+    fn attach(owner: u32) -> Option<Self> {
+        Self::acquire(primary_ticket(owner)?, false).ok()
+    }
+}
+
+fn select_ticket(owner: Option<u32>, live: Option<Ticket>, session: Option<Ticket>, workspace: Option<Ticket>) -> Option<Ticket> {
+    let t = live.or(session).or(workspace)?;
+    (owner.is_none_or(|pid| pid == t.owner) && session.is_none_or(|s| s == t) && workspace.is_none_or(|s| s == t)).then_some(t)
+}
+
+fn owner_gone(pid: u32) -> bool {
+    unsafe {
+        let p = match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(p) => p,
+            Err(e) => return e.code() == ERROR_INVALID_PARAMETER.to_hresult(),
+        };
+        let gone = WaitForSingleObject(p, 0) == WAIT_OBJECT_0;
+        let _ = CloseHandle(p);
+        gone
+    }
+}
+
 // Verify the actual Explorer window rather than trusting a handle from disk.
-fn recover(owner: Option<u32>, probe: bool) -> bool {
-    let Some(t) = Ticket::read(probe) else { return !marker(probe).exists() };
-    if owner.is_some_and(|pid| pid != t.owner) {
+fn recover(owner: Option<u32>, probe: bool, memory: Option<&Recovery>) -> bool {
+    let live = memory.filter(|r| r.hidden.armed() || r.expanded.armed());
+    let session = Ticket::read(probe);
+    let workspace = if probe { None } else { area::read() };
+    let Some(t) = select_ticket(owner, live.map(|r| r.ticket), session, workspace) else {
+        return live.is_none() && !marker(probe).exists() && (probe || !area::exists());
+    };
+    if owner.is_none() && t.owner != process::id() && !owner_gone(t.owner) {
         return false;
     }
-    if !probe && t.matches() {
+    if !probe {
         let h = util::hwnd(t.bar);
-        if !taskbar::explorer_bars().contains(&h) {
-            return false;
-        }
-        if !show_again(h, || t.matches()) {
+        if t.matches() {
+            if !taskbar::explorer_bars().contains(&h) {
+                return false;
+            }
+            let restored = area::restore(t, live.map(|r| &r.expanded));
+            if !show_again(h, || t.matches()) || !restored {
+                return false;
+            }
+        } else if !area::forget(t) {
+            // Explorer restarted. Its new window and work area are not ours.
             return false;
         }
     }
-    if Ticket::read(probe) == Some(t) {
-        let _ = fs::remove_file(marker(probe));
+    if !t.clear(&marker(probe)) {
+        return false;
     }
-    !marker(probe).exists()
+    if let Some(r) = live {
+        r.hidden.clear();
+        r.expanded.clear();
+    }
+    true
 }
 
 // A hide request may still be queued when the application exits.
 fn show_again(h: HWND, still_ours: impl Fn() -> bool) -> bool {
     unsafe {
+        if !still_ours() {
+            return true;
+        }
         let _ = ShowWindowAsync(h, SW_SHOWNA);
         for _ in 0..30 {
             std::thread::sleep(Duration::from_millis(20));
@@ -124,11 +243,12 @@ fn show_again(h: HWND, still_ours: impl Fn() -> bool) -> bool {
 }
 
 pub fn restore() -> bool {
-    recover(None, false)
+    let live = if active() { Recovery::attach(process::id()) } else { None };
+    recover(None, false, live.as_ref())
 }
 
 pub fn restore_owner(pid: u32) -> bool {
-    recover(Some(pid), false)
+    recover(Some(pid), false, Recovery::attach(pid).as_ref())
 }
 
 // The watchdog only restores. A caller cannot instruct it to hide a window.
@@ -136,6 +256,15 @@ pub fn watch(pid: u32, host: isize, probe: bool) -> bool {
     if pid == 0 || pid == process::id() {
         return false;
     }
+    // Resolve Explorer independently before acknowledging readiness. Never
+    // accept a taskbar handle or workspace coordinates from a command line.
+    let live = if probe {
+        None
+    } else {
+        let Some(r) = Recovery::attach(pid) else { return false };
+        Some(r)
+    };
+    let mut hung = false;
     unsafe {
         let Ok(parent) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
         let same = util::process_path(pid).zip(util::process_path(process::id())).is_some_and(|(a, b)| a.eq_ignore_ascii_case(&b));
@@ -154,6 +283,7 @@ pub fn watch(pid: u32, host: isize, probe: bool) -> bool {
             if !probe {
                 hangs = if IsHungAppWindow(util::hwnd(host)).as_bool() { hangs + 1 } else { 0 };
                 if hangs >= 3 {
+                    hung = true;
                     break;
                 }
             }
@@ -161,11 +291,19 @@ pub fn watch(pid: u32, host: isize, probe: bool) -> bool {
         let _ = CloseHandle(parent);
     }
     let _ = fs::remove_file(ready(pid));
-    if Ticket::read(probe).is_some_and(|t| t.owner == pid) {
-        recover(Some(pid), probe)
-    } else {
-        true
+    if !probe && !live.as_ref().is_some_and(|r| r.hidden.armed() || r.expanded.armed()) {
+        return true;
     }
+    let restored = recover(Some(pid), probe, live.as_ref());
+    // ABM_REMOVE can wait on Explorer. Schedule the show request first.
+    if hung && restored {
+        let mut host_pid = 0;
+        unsafe { GetWindowThreadProcessId(util::hwnd(host), Some(&mut host_pid)) };
+        if host_pid == pid {
+            crate::spacing::release(host);
+        }
+    }
+    restored
 }
 
 fn launch_watch(host: isize, probe: bool) -> Result<Child> {
@@ -222,38 +360,68 @@ impl Drop for Hotkeys {
     }
 }
 
-/// Resume only after seeing the validated Explorer popup open and then close.
-/// Never infer closure from a missing class or a failed attempt to open it.
-#[derive(Default)]
-struct TrayWait {
-    polls: u8,
-    seen: bool,
-    closed: u8,
+/// A successful ShowWindowAsync queues a request. Only an observed hidden
+/// window authorizes shortcuts and workspace changes. Recovery stays armed
+/// in both states, since a queued request may run after we decide to exit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Cover {
+    #[default]
+    Initial,
+    Requested(Instant),
+    Hidden,
 }
 
-impl TrayWait {
-    fn poll(&mut self, visible: bool) -> Option<bool> {
-        if visible {
-            self.seen = true;
-            self.closed = 0;
-        } else if self.seen {
-            self.closed += 1;
-            if self.closed >= 3 {
-                return Some(true);
-            }
-        } else {
-            self.polls += 1;
-            if self.polls >= 20 {
-                return Some(false);
-            }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Hide,
+    Wait,
+    Ready,
+    Timeout,
+}
+
+impl Cover {
+    const TIMEOUT: Duration = Duration::from_millis(1500);
+
+    fn observe(&mut self, now: Instant, visible: bool) -> Step {
+        if !visible {
+            *self = Self::Hidden;
+            return Step::Ready;
         }
-        None
+        if let Self::Requested(since) = *self {
+            if now.saturating_duration_since(since) >= Self::TIMEOUT {
+                return Step::Timeout;
+            }
+            return Step::Wait;
+        }
+        *self = Self::Requested(now);
+        Step::Hide
+    }
+}
+
+#[test]
+fn pending_hides_are_bounded_and_never_own_the_keyboard_or_workspace() {
+    let start = Instant::now();
+    for initial in [Cover::Initial, Cover::Hidden] {
+        let mut state = initial;
+        assert_eq!(state.observe(start, true), Step::Hide);
+        for delay in [1, 50, 100, 650, 1499] {
+            assert_eq!(state.observe(start + Duration::from_millis(delay), true), Step::Wait);
+            assert_eq!(state, Cover::Requested(start));
+        }
+        let mut late = state;
+        assert_eq!(late.observe(start + Cover::TIMEOUT, true), Step::Timeout);
+        assert_ne!(late, Cover::Hidden);
+        assert_eq!(state.observe(start + Duration::from_millis(120), false), Step::Ready);
+        assert_eq!(state, Cover::Hidden);
+        assert_eq!(state.observe(start + Cover::TIMEOUT, false), Step::Ready);
+        assert_eq!(state.observe(start + Cover::TIMEOUT, true), Step::Hide);
     }
 }
 
 pub struct Session {
-    ticket: Ticket,
-    tray: Option<TrayWait>,
+    cover: Cover,
+    space: crate::spacing::Space,
+    recovery: Recovery,
     _hotkeys: Hotkeys,
     watcher: Child,
     pub paused: bool,
@@ -267,8 +435,9 @@ impl Session {
         }
         let ticket = candidate()?;
         let hotkeys = Hotkeys::register(host)?;
+        let recovery = Recovery::acquire(ticket, true)?;
         let watcher = launch_watch(host, false)?;
-        let session = Self { ticket, tray: None, _hotkeys: hotkeys, watcher, paused: false, active: false };
+        let session = Self { cover: Cover::Initial, recovery, space: Default::default(), _hotkeys: hotkeys, watcher, paused: false, active: false };
         ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(session)
     }
@@ -278,11 +447,17 @@ pub fn check() -> bool {
     candidate().is_ok()
 }
 
-fn candidate() -> Result<Ticket> {
-    let h = taskbar::explorer_bars().into_iter().find(|&h| primary(h)).ok_or_else(|| err(tr("Windows taskbar not found.")))?;
+fn primary_ticket(owner: u32) -> Option<Ticket> {
+    let h = taskbar::explorer_bars().into_iter().find(|&h| primary(h))?;
     let mut explorer = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut explorer)) };
+    (explorer != 0).then_some(Ticket { owner, bar: util::id(h), explorer })
+}
+
+fn candidate() -> Result<Ticket> {
+    let ticket = primary_ticket(process::id()).ok_or_else(|| err(tr("Windows taskbar not found.")))?;
+    let h = util::hwnd(ticket.bar);
     unsafe {
-        GetWindowThreadProcessId(h, Some(&mut explorer));
         let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let mut r = RECT::default();
         if !IsWindowVisible(h).as_bool()
@@ -294,76 +469,90 @@ fn candidate() -> Result<Ticket> {
             return Err(err(tr("The Windows taskbar must be visible at the bottom of the main display with auto-hide off.")));
         }
     }
-    Ok(Ticket { owner: process::id(), bar: util::id(h), explorer })
+    Ok(ticket)
 }
 
 impl Session {
-    pub fn follow_tray(&mut self) {
-        if self.paused {
-            self.tray = Some(TrayWait::default());
-        }
-    }
-
-    /// A short, faster polling interval is used only while waiting for the popup.
-    pub fn tray_status(&mut self, enabled: bool) -> (bool, u64) {
-        if !enabled || !self.paused {
-            self.tray = None;
-        }
-        let Some(wait) = &mut self.tray else { return (false, 1000) };
-        let open = unsafe {
-            FindWindowW(windows::core::w!("NotifyIconOverflowWindow"), None).is_ok_and(|h| {
-                let mut pid = 0;
-                GetWindowThreadProcessId(h, Some(&mut pid));
-                pid == self.ticket.explorer && IsWindowVisible(h).as_bool()
-            })
-        };
-        match wait.poll(open) {
-            None => (false, if open { 300 } else { 120 }),
-            Some(resume) => {
-                self.tray = None;
-                (resume && candidate().ok() == Some(self.ticket), 1000)
-            }
-        }
-    }
-
     pub fn toggle(&mut self) -> bool {
-        self.tray = None;
-        if self.active && !recover(Some(self.ticket.owner), false) {
+        if self.active && !recover(Some(self.recovery.ticket.owner), false, Some(&self.recovery)) {
             return false;
         }
-        if self.paused && candidate().ok() != Some(self.ticket) {
+        self.space.clear();
+        if self.paused && candidate().ok() != Some(self.recovery.ticket) {
             return false;
         }
         self.active = false;
+        self.cover = Cover::Initial;
         self.paused = !self.paused;
         ACTIVE.store(!self.paused, std::sync::atomic::Ordering::Relaxed);
         true
     }
 
+    pub fn reserve_gap(&mut self, host: isize, monitor: &util::Monitor, height: i32, floating: bool) {
+        let t = self.recovery.ticket;
+        if self.is_covering() && self.recovery.hidden.armed() && t.matches() {
+            if floating {
+                self.space.clear();
+                area::expand(t, &self.recovery.expanded);
+            } else if area::restore(t, Some(&self.recovery.expanded)) {
+                self.space.update(host, t.bar, monitor, height);
+            }
+        } else {
+            self.space.clear();
+        }
+    }
+
     pub fn is_covering(&self) -> bool {
-        self.active && !self.paused
+        self.active && !self.paused && self.cover == Cover::Hidden
+    }
+
+    pub fn pending(&self) -> bool {
+        matches!(self.cover, Cover::Requested(_))
+    }
+
+    pub fn retry_workspace(&self) -> bool {
+        self.is_covering() && self.space.retry_due()
     }
 
     // Only called after a successful frame on the primary display.
-    pub fn maintain(&mut self) -> bool {
-        if !matches!(self.watcher.try_wait(), Ok(None)) || !self.ticket.matches() {
+    pub fn maintain(&mut self, floating: bool, moving: bool) -> bool {
+        let ticket = self.recovery.ticket;
+        if !matches!(self.watcher.try_wait(), Ok(None)) || !ticket.matches() {
             return false;
         }
         if self.paused {
             return true;
         }
-        let h = util::hwnd(self.ticket.bar);
+        let h = util::hwnd(ticket.bar);
         if !self.active {
-            if candidate().ok() != Some(self.ticket) || self.ticket.record(false).is_err() {
+            if candidate().ok() != Some(ticket) || marker(false).exists() || area::exists() || ticket.record(false).is_err() {
                 return false;
             }
             self.active = true;
-        }
-        unsafe {
-            if !IsWindowVisible(h).as_bool() {
-                return true;
+            if !self.recovery.hidden.arm() {
+                return false;
             }
-            Ticket::read(false) == Some(self.ticket) && candidate().ok() == Some(self.ticket) && ShowWindowAsync(h, SW_HIDE).as_bool()
+        }
+        if !self.recovery.hidden.armed() {
+            return false;
+        }
+        match self.cover.observe(Instant::now(), unsafe { IsWindowVisible(h).as_bool() }) {
+            Step::Ready => {
+                if floating && !moving {
+                    area::expand(ticket, &self.recovery.expanded);
+                }
+                true
+            }
+            Step::Wait => true,
+            Step::Timeout => false,
+            Step::Hide => {
+                self.space.clear();
+                Ticket::read(false) == Some(ticket)
+                    && (candidate().ok() == Some(ticket) || floating && area::owns_edge(ticket))
+                    && self.recovery.hidden.armed()
+                    && ticket.matches()
+                    && unsafe { ShowWindowAsync(h, SW_HIDE).as_bool() }
+            }
         }
     }
 }
@@ -372,8 +561,9 @@ impl Drop for Session {
     fn drop(&mut self) {
         ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
         if self.active {
-            recover(Some(self.ticket.owner), false);
+            recover(Some(self.recovery.ticket.owner), false, Some(&self.recovery));
         }
+        self.space.clear();
     }
 }
 
@@ -416,19 +606,6 @@ pub fn probe_owner() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn resume_requires_a_visible_tray_and_a_confirmed_close() {
-        let mut wait = TrayWait::default();
-        for _ in 0..19 {
-            assert_eq!(wait.poll(false), None);
-        }
-        assert_eq!(wait.poll(false), Some(false));
-        let mut wait = TrayWait::default();
-        for v in [false, true, false, false, true, false, false] {
-            assert_eq!(wait.poll(v), None);
-        }
-        assert_eq!(wait.poll(false), Some(true));
-    }
 
     #[test]
     fn show_after_async_hide_on_our_zero_size_window() {
@@ -470,6 +647,27 @@ mod tests {
             let _ = PostMessageW(Some(h), WM_QUIT, WPARAM(0), LPARAM(0));
         }
         owner.join().unwrap();
+    }
+
+    #[test]
+    fn recovery_uses_live_ownership_even_when_files_are_gone() {
+        let t = Ticket { owner: 23, bar: 111, explorer: 42 };
+        let bad = Ticket::parse("23 111");
+        assert_eq!(select_ticket(Some(23), Some(t), None, bad), Some(t));
+        assert_eq!(select_ticket(Some(23), None, bad, Some(t)), Some(t));
+        assert_eq!(select_ticket(None, None, Some(t), None), Some(t));
+        assert_eq!(select_ticket(Some(23), None, bad, None), None);
+    }
+
+    #[test]
+    fn never_recover_a_successor_or_cross_an_explorer_restart() {
+        let t = Ticket { owner: 23, bar: 111, explorer: 42 };
+        for other in [Ticket { owner: 24, ..t }, Ticket { bar: 222, ..t }, Ticket { explorer: 43, ..t }] {
+            assert_eq!(select_ticket(Some(23), Some(t), Some(other), None), None);
+            assert_eq!(select_ticket(Some(23), Some(t), Some(t), Some(other)), None);
+            assert_eq!(select_ticket(None, None, Some(t), Some(other)), None);
+        }
+        assert_eq!(select_ticket(Some(24), None, Some(t), Some(t)), None);
     }
 
     #[test]

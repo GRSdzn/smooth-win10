@@ -63,23 +63,40 @@ const PNG: PCWSTR = w!("PNG");
 /// # Safety
 /// `g` must be a live handle.
 pub unsafe fn text_in(g: HGLOBAL) -> Option<String> {
-    let b = unsafe { copy(g) }?;
-    let t = crate::util::text(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>());
-    (!t.trim().is_empty() && t.len() < LONGEST).then_some(t)
+    unsafe { with_block(g, LONGEST * 2 + 64, clipboard_text) }
 }
-fn bytes(format: u32) -> Option<Vec<u8>> {
-    unsafe { copy(HGLOBAL(GetClipboardData(format).ok()?.0)) }
+
+fn clipboard_text(b: &[u8]) -> Option<String> {
+    let words = b.as_chunks::<2>().0.iter().map(|p| u16::from_le_bytes(*p)).take_while(|&v| v != 0);
+    let mut t = String::new();
+    for c in char::decode_utf16(words) {
+        t.push(c.unwrap_or(char::REPLACEMENT_CHARACTER));
+        if t.len() >= LONGEST {
+            return None;
+        }
+    }
+    (!t.trim().is_empty()).then_some(t)
 }
-unsafe fn copy(g: HGLOBAL) -> Option<Vec<u8>> {
+
+const MAX_PNG_BYTES: usize = 64 * 1024 * 1024;
+
+unsafe fn with_block<T>(g: HGLOBAL, limit: usize, read: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
     unsafe {
+        let n = GlobalSize(g);
+        if n == 0 || n > limit {
+            return None;
+        }
         let p = GlobalLock(g) as *const u8;
         if p.is_null() {
             return None;
         }
-        let v = std::slice::from_raw_parts(p, GlobalSize(g)).to_vec();
+        let result = read(std::slice::from_raw_parts(p, n));
         let _ = GlobalUnlock(g);
-        Some(v)
+        result
     }
+}
+fn block<T>(format: u32, limit: usize, read: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+    unsafe { with_block(HGLOBAL(GetClipboardData(format).ok()?.0), limit, read) }
 }
 
 pub fn read(owner: isize) -> Option<Clip> {
@@ -101,18 +118,37 @@ pub fn read_changed(owner: isize, last: &mut u32) -> Option<Clip> {
     }
 }
 
-fn read_open() -> Option<Clip> {
+fn allowed() -> bool {
     unsafe {
         let has = |f: u32| IsClipboardFormatAvailable(f).is_ok();
         for name in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("Clipboard Viewer Ignore")] {
             if has(RegisterClipboardFormatW(name)) {
-                return None;
+                return false;
             }
         }
         let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
-        if has(history) && bytes(history).is_some_and(|b| b.first() == Some(&0)) {
+        !has(history) || block(history, 1024, |b| b.first().copied()).is_some_and(|v| v != 0)
+    }
+}
+
+/// A paste into an edit field should never fetch a file list or decode a bitmap.
+pub fn read_text(owner: isize) -> Option<String> {
+    let _open = Open::new(owner)?;
+    unsafe {
+        let format = CF_UNICODETEXT.0 as u32;
+        if IsClipboardFormatAvailable(format).is_err() || !allowed() {
             return None;
         }
+        text_in(HGLOBAL(GetClipboardData(format).ok()?.0))
+    }
+}
+
+fn read_open() -> Option<Clip> {
+    if !allowed() {
+        return None;
+    }
+    unsafe {
+        let has = |f: u32| IsClipboardFormatAvailable(f).is_ok();
         if has(CF_HDROP.0 as u32) {
             let d = HDROP(GetClipboardData(CF_HDROP.0 as u32).ok()?.0);
             return Some(Clip::Files(dropped(d))).filter(|c| *c != Clip::Files(vec![]));
@@ -122,11 +158,13 @@ fn read_open() -> Option<Clip> {
         }
         // The usual bitmap knows nothing of transparency.
         let png = RegisterClipboardFormatW(PNG);
-        if let Some(b) = has(png).then(|| bytes(png)).flatten().filter(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")) {
-            return Some(Clip::Png(b));
+        if has(png) {
+            if let Some(b) = block(png, MAX_PNG_BYTES, |b| b.starts_with(b"\x89PNG\r\n\x1a\n").then(|| b.to_vec())) {
+                return Some(Clip::Png(b));
+            }
         }
         if has(CF_DIB.0 as u32) {
-            return dib(&bytes(CF_DIB.0 as u32)?).map(Clip::Image);
+            return block(CF_DIB.0 as u32, crate::image::MAX_OUTPUT_BYTES + 4096, dib).map(Clip::Image);
         }
         None
     }
@@ -153,7 +191,17 @@ fn dib(b: &[u8]) -> Option<Pixels> {
         }
         let h = std::ptr::read_unaligned(b.as_ptr() as *const BITMAPINFOHEADER);
         let (w, rows) = (h.biWidth, h.biHeight.unsigned_abs());
-        if h.biSize < 40 || w <= 0 || rows == 0 || w > 20_000 || rows > 20_000 || !matches!(h.biBitCount, 8 | 16 | 24 | 32) {
+        if !matches!(h.biSize, 40 | 52 | 56 | 108 | 124)
+            || h.biPlanes != 1
+            || w <= 0
+            || rows == 0
+            || w > 20_000
+            || rows > 20_000
+            || !matches!(h.biBitCount, 8 | 16 | 24 | 32)
+            || h.biClrUsed > (1u32 << h.biBitCount.min(8))
+            || !(h.biCompression == BI_RGB.0 || h.biCompression == BI_BITFIELDS.0 && matches!(h.biBitCount, 16 | 32))
+            || crate::image::output_bytes(w as u32, rows).is_none()
+        {
             return None;
         }
         let colors = if h.biBitCount <= 8 {
@@ -174,8 +222,9 @@ fn dib(b: &[u8]) -> Option<Pixels> {
         let dc = GetDC(None);
         let bmp = CreateDIBitmap(dc, Some(&h), CBM_INIT as u32, Some(b.as_ptr().add(start) as _), Some(b.as_ptr() as *const BITMAPINFO), DIB_RGB_COLORS);
         ReleaseDC(None, dc);
-        let mut p = crate::image::from_hbitmap(bmp)?;
+        let pixels = crate::image::from_hbitmap(bmp);
         let _ = DeleteObject(bmp.into());
+        let mut p = pixels?;
         p.bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|q| q[3] = 255);
         Some(p)
     }
@@ -199,17 +248,25 @@ fn put(format: u32, data: &[u8]) -> bool {
         let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return false };
         let p = GlobalLock(g) as *mut u8;
         if p.is_null() {
+            let _ = GlobalFree(Some(g));
             return false;
         }
         std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
         let _ = GlobalUnlock(g);
-        SetClipboardData(format, Some(HANDLE(g.0))).is_ok()
+        if SetClipboardData(format, Some(HANDLE(g.0))).is_err() {
+            // The clipboard only owns the allocation after a successful transfer.
+            let _ = GlobalFree(Some(g));
+            return false;
+        }
+        true
     }
 }
 pub fn write(owner: isize, c: &Clip) -> bool {
     unsafe {
         let Some(_open) = Open::new(owner) else { return false };
-        let _ = EmptyClipboard();
+        if EmptyClipboard().is_err() {
+            return false;
+        }
         match c {
             Clip::Text(t) => put(CF_UNICODETEXT.0 as u32, &t.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>()),
             Clip::Files(f) => {
@@ -233,6 +290,24 @@ pub fn write(owner: isize, c: &Clip) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn text_stops_at_nul_and_rejects_oversized_content_without_a_second_full_copy() {
+        let bytes = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        assert_eq!(clipboard_text(&bytes("naïve 🗺\0other")).as_deref(), Some("naïve 🗺"));
+        assert_eq!(clipboard_text(&[b'a', 0, b'b']), Some("a".into()));
+        assert_eq!(clipboard_text(&bytes(" \n\t")), None);
+        assert!(clipboard_text(&bytes(&"Я".repeat(LONGEST / 2))).is_none());
+    }
+    #[test]
+    fn oversized_bitmap_is_rejected_before_gdi() {
+        let mut b = [0u8; 40];
+        b[0] = 40;
+        b[4..8].copy_from_slice(&20000i32.to_le_bytes());
+        b[8..12].copy_from_slice(&(-20000i32).to_le_bytes());
+        b[12] = 1;
+        b[14] = 32;
+        assert!(dib(&b).is_none());
+    }
     #[test]
     fn transparent_pictures_lie_on_white() {
         // Clear, half red (premultiplied), solid blue, above a row of black.

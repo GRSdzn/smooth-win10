@@ -1,9 +1,9 @@
 //! The label describes the foreground thread, independently of the UI language.
 //! Reading a layout does not require keyboard hooks or access to typed text.
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardLayoutList, HKL};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW, GUITHREADINFO, WM_INPUTLANGCHANGEREQUEST};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO};
 
 fn foreground() -> Option<(HWND, u32)> {
     unsafe {
@@ -17,9 +17,37 @@ fn foreground() -> Option<(HWND, u32)> {
 }
 
 pub fn current() -> Option<u16> {
-    let (_, tid) = foreground()?;
-    let lang = unsafe { GetKeyboardLayout(tid) }.0 as usize as u16;
-    (lang != 0).then_some(lang)
+    let (window, thread) = foreground()?;
+    // A hosted editor can own the focus on another thread of the same input queue.
+    let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    unsafe {
+        let focused = if GetGUIThreadInfo(thread, &mut info).is_ok() && !info.hwndFocus.is_invalid() { GetWindowThreadProcessId(info.hwndFocus, None) } else { 0 };
+        let mut lang = GetKeyboardLayout(if focused == 0 { thread } else { focused }).0 as usize as u16;
+        if lang == 0 && focused != 0 && focused != thread {
+            lang = GetKeyboardLayout(thread).0 as usize as u16;
+        }
+        (lang != 0 && GetForegroundWindow() == window).then_some(lang)
+    }
+}
+
+/// Legacy console hosts can return a null HKL. Keep the last known
+/// language, or seed the button on launch from our own Windows input queue.
+pub fn fallback(last: u16, event: isize) -> Option<u16> {
+    if event != 0 {
+        let mut installed = [HKL::default(); 32];
+        let count = unsafe { GetKeyboardLayoutList(Some(&mut installed)) }.max(0) as usize;
+        if let Some(h) = installed.iter().take(count).find(|h| h.0 as isize == event) {
+            let code = h.0 as usize as u16;
+            if code != 0 {
+                return Some(code);
+            }
+        }
+    }
+    if last != 0 {
+        return Some(last);
+    }
+    let initial = unsafe { GetKeyboardLayout(0) }.0 as usize as u16;
+    (initial != 0).then_some(initial)
 }
 
 pub fn label(lang: u16) -> String {
@@ -32,42 +60,29 @@ pub fn label(lang: u16) -> String {
     }
 }
 
-fn next(layouts: &[HKL], active: HKL) -> Option<HKL> {
-    let position = layouts.iter().position(|h| *h == active)?;
-    let target = layouts[(position + 1) % layouts.len()];
-    (target != active && !target.0.is_null()).then_some(target)
-}
-
-/// Only on an explicit click. Windows lets the target app decline the request.
-/// Never activate a layout globally or retry against a different window.
+/// Ask Windows to change the input profile in exactly the same way as
+/// Win+Space. A Chromium host and its focused child can have different TIDs.
+/// Do not infer success from a queued message or update the label speculatively.
 pub fn request_next() -> bool {
-    let Some((window, tid)) = foreground() else { return false };
-    unsafe {
-        let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-        if GetGUIThreadInfo(tid, &mut info).is_err() {
-            return false;
-        }
-        let focus = if info.hwndFocus.is_invalid() { window } else { info.hwndFocus };
-        let count = GetKeyboardLayoutList(None);
-        if count < 2 {
-            return false;
-        }
-        let mut layouts = vec![HKL::default(); count as usize];
-        let n = GetKeyboardLayoutList(Some(&mut layouts));
-        if n < 2 || n > count {
-            return false;
-        }
-        let Some(target) = next(&layouts[..n as usize], GetKeyboardLayout(tid)) else { return false };
-        if GetForegroundWindow() != window || GetWindowThreadProcessId(focus, None) != tid {
-            return false;
-        }
-        PostMessageW(Some(focus), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(target.0 as isize)).is_ok()
+    let Some((window, _)) = foreground() else { return false };
+    if unsafe { GetKeyboardLayoutList(None) } < 2 || unsafe { GetForegroundWindow() } != window {
+        return false;
     }
+    smooth_platform::keys::next_layout()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unavailable_console_layout_preserves_the_button_and_rejects_bad_handles() {
+        let local = unsafe { GetKeyboardLayout(0) }.0 as isize;
+        assert_ne!(local, 0);
+        assert_eq!(fallback(0, 0), Some(local as u16));
+        assert_eq!(fallback(0x415, 0), Some(0x415));
+        assert_eq!(fallback(0x415, -1), Some(0x415));
+        assert_eq!(fallback(0x415, local), Some(local as u16));
+    }
     #[test]
     fn labels_use_the_input_language() {
         assert_eq!(label(0x0419), "RU");
@@ -75,12 +90,8 @@ mod tests {
         assert_eq!(label(0x0415), "PL");
     }
     #[test]
-    fn cycle_wraps_and_never_switches_unknown_layouts() {
-        let [a, b, c] = [0x409usize, 0x419, 0x415].map(|h| HKL(h as _));
-        assert_eq!(next(&[a, b], a), Some(b));
-        assert_eq!(next(&[a, b], b), Some(a));
-        assert_eq!(next(&[a, b], c), None);
-        assert_eq!(next(&[a], a), None);
-        assert_eq!(next(&[], a), None);
+    fn unrelated_ui_languages_do_not_change_the_hkl_label() {
+        assert_eq!(label(0x0407), "DE");
+        assert_eq!(label(0x040c), "FR");
     }
 }

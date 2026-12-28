@@ -3,33 +3,128 @@
 <p align="center"><a href="README.md">English</a> &nbsp;·&nbsp; <a href="README.ru.md">Русский</a> &nbsp;·&nbsp; <strong>Polski</strong></p>
 
 <p align="center"><strong>Pływający pasek zadań z widokiem na tapetę pulpitu.</strong><br>
-Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.2.0-alpha.1 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
+Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.3.0-beta.3 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
 
 ![Po lewej wykres obciążenia procesora, na środku Start i aplikacje, po prawej wskaźniki i zegar](docs/images/bar-pl.png)
 
-Smooth Win10 to wersja [Smooth autorstwa fursonek](https://github.com/fursonek/smooth) dla Windows 10. Menu Start i aplikacje znajdują się na środku ekranu. W przerwach między grupami widać tapetę. Gdy zmaksymalizujesz okno, pasek może dopasować wysokość do miejsca zarezerwowanego przez Windows.
+Smooth Win10 to wersja [Smooth autorstwa fursonek](https://github.com/fursonek/smooth) dla Windows 10. Menu Start i aplikacje znajdują się na środku, a zegar i głośność po prawej. Nowy profil automatycznie chowa pasek. Zatrzymaj wskaźnik przy dolnej krawędzi, aby go wysunąć. Jeśli pasek Windows jest widoczny, zatrzymaj wskaźnik tuż nad nim.
+
+## Nowości w beta.3
+
+Podczas przewijania listy okien i siatki przypiętych aplikacji Smooth odświeża tylko widoczne wiersze. Jeśli przed zamknięciem grupy pojawi się w niej nowe okno, panel anuluje polecenie. Gdy aplikacja zmieni treść powiadomienia, baner zachowa swoje miejsce w kolejce.
+
+### Funkcje dostępne od beta.2
+
+| Cel | Jak to zrobić |
+| --- | --- |
+| Utworzyć grupę aplikacji | W menu Start z pustym polem wyszukiwania naciśnij **Ctrl+Shift+G**. Dodawaj aplikacje prawym przyciskiem myszy. **Ctrl+G** otwiera listę grup, **Ctrl+Tab** przełącza grupy, a **F2** zmienia nazwę wybranej grupy. Możesz utworzyć do 12 grup |
+| Znaleźć okno według tytułu | Otwórz Start lub kliknij zegar, naciśnij **F6** i wpisz tytuł. W sekcji **Aplikacje** wybierz podgląd na żywo, ikony lub listę. **Alt+Tab** pozostaje w gestii systemu Windows |
+| Wybrać przyciski pod powiadomieniami | W sekcji [**Kalendarz i widżety → Szybkie akcje**](docs/images/home-actions-pl.png) wybierz maksymalnie osiem spośród 16 akcji. Przeciągaj przyciski, aby zmienić ich kolejność |
+| Ustawić drugi ekran | W ustawieniach paska na tym ekranie włącz **Osobne widżety na tym ekranie**. Lewa część paska ma własny zestaw, kolejność i szerokość widżetów. Zastąpienie paska systemowego dotyczy tylko ekranu głównego |
+| Sprawdzić przejście | W sekcji **Animacje** wybierz moduł, ustaw krzywe pojawiania się i ukrywania, po czym naciśnij **Ctrl+Enter** |
+| Sprawdzić obciążenie | **O programie → Pomiar przez 15 sekund** pokazuje obciążenie procesu paska, pamięć, uchwyty i czas przygotowania interfejsu. **F1** otwiera instrukcję skrótów |
+
+W sekcji **Powiadomienia** możesz ograniczyć banery do ekranu głównego. Włącz opcję **Okno wymaga uwagi**, aby raz pokazać nazwę aplikacji z migającą ikoną. Treść i historia wiadomości wymagają powiadomień systemu Windows.
+
+W nowych sieciach Wi-Fi opcja **Zapamiętaj tę sieć** jest domyślnie wyłączona. Jasność wbudowanego ekranu uwzględnia poziomy dostępne dla bieżącego źródła zasilania. Na zgodnym monitorze zewnętrznym włącz **DDC/CI** dla tego ekranu w sekcji **Ogólne**. Jeśli regulacja jest niedostępna, przycisk otwiera ustawienia ekranu systemu Windows.
+
+## Dopasuj pasek do swoich potrzeb
+
+W ustawieniach naciśnij **Ctrl+F** i wpisz na przykład „rozmycie”, „głośność” lub „gładzik”. Enter otworzy wybraną opcję. W sekcji **Ogólne → Szybkość przewijania** wybierz wartość od 50 do 200%. Krok regulacji głośności pozostanie bez zmian.
+
+W sekcji **Profile wyglądu** zapisz trzy zestawy kolorów, szkła, układu i animacji. Na stronach wyglądu, profili, animacji, paska i aplikacji użyj **Ctrl+Z** i **Ctrl+Y**, aby cofnąć i ponowić do 20 zmian. Jedno przeciągnięcie suwaka to jedna zmiana. Przypięte aplikacje i ustawienia Windows pozostają na miejscu.
+
+![Profile wyglądu z podglądem Air Focus i Dock](docs/images/beta-profiles-pl.png)
+
+Przycisk **Eksportuj** tworzy plik `.data/SmoothStyle.json` obok programu. Przenieś go przed kolejnym eksportem. Aby użyć go w innej wersji, umieść go w jej folderze `.data`, kliknij **Importuj**, porównaj podglądy i wybierz **Zastosuj**. Esc anuluje podgląd. Program odrzuca pliki większe niż 32 KB i nieobsługiwane ustawienia.
+
+**Trzy gotowe warianty**
+
+- [Air Focus](crates/core/styles/air-focus/SmoothStyle.json) ma ciemne szkło i wskaźnik procesora po lewej. Boczne moduły pojawiają się 70 ms po środkowym.
+- [Pearl Dock](crates/core/styles/pearl-dock/SmoothStyle.json) to jasny dok z większymi ikonami bez wskaźnika procesora. Moduły poruszają się razem.
+- [Graphite](crates/core/styles/graphite/SmoothStyle.json) to zwarty pasek bez rozmycia, animacji i przewijania tytułów.
+
+Zapisz obecny wygląd w wolnym profilu. Skopiuj jeden plik `SmoothStyle.json` do folderu `.data` obok programu i wybierz **Profile wyglądu → Importuj**. Wszystkie przykłady ukrywają odtwarzacz i zachowują moduł powiadomień. Aby cofnąć zmianę, naciśnij **Ctrl+Z** lub przywróć zapisany profil.
+
+| W menu Start | Działanie |
+| --- | --- |
+| **Ctrl+L** przy pustym polu wyszukiwania | Przejdź do wybranej litery |
+| **Ctrl+F** | Ustaw fokus w polu wyszukiwania |
+| **Page Up / Page Down** | Przewijaj listę aplikacji lub wyniki |
+| **Ctrl+strzałka** po wybraniu przypiętej aplikacji | Zmień jej pozycję |
+
+W sekcji **Animacje** wybierz moduł. Osobno ustaw czas pojawiania się i znikania od 80 do 650 ms oraz dodatkowe opóźnienie od 0 do 500 ms. Strzałki zmieniają czas o 10 ms, a z klawiszem Shift o 1 ms. Oś czasu pokazuje kolejność animacji. Można też ustawić szerokość strefy przy krawędzi i czas oczekiwania na reakcję.
+
+## Widoczna dolna krawędź okna i układ widżetów
+
+1. Aby pasek pozostał widoczny, kliknij go prawym przyciskiem i wybierz **Dostosuj pasek → Chowaj automatycznie → Nigdy**. Tryb **Automatycznie** odsłania dół zmaksymalizowanego okna. Wybierz **Zawsze**, aby ponownie włączyć ukrywanie.
+2. Włącz widżety i przeciągnij kropki obok numeru, aby zmienić kolejność. Podgląd aktualizuje się w trakcie przesuwania. Puść przycisk, aby zapisać układ, lub naciśnij **Esc**, aby anulować. Strzałki działają również z klawiaturą.
+3. Wybierz **Na górę**, aby nadać priorytet ukrytemu widżetowi, lub włącz **Wąskie widżety**. Kliknij widżet, aby zobaczyć szczegóły. Gdy tryb wąski zwolni miejsce, obok przełącznika zobaczysz prognozę. Zapis „→ 5/6” oznacza, że zmieści się pięć z sześciu widżetów.
+
+Tryb **Pływający** zachowuje odstęp nawet wtedy, gdy pasek zasłania część okna. W trybie kompaktowym pasek pozostaje przy krawędzi. Ustawienia można przewijać dwoma palcami lub przeciągając suwak po prawej stronie.
+
+![Podgląd paska z ustawieniami odstępu i kolejności widżetów](docs/images/editor-pl.png)
+
+## Motywy, rozmycie i wskaźniki
+
+W sekcji **Ustawienia → Wygląd** wybierz motyw, a następnie ustaw tło, akcent, krycie, domieszkę koloru i obrys. **Mój motyw → Zapisz motyw** zachowuje jeden własny wariant. Po wypróbowaniu innego motywu kliknij **Zastosuj**, aby wrócić do zapisanego.
+
+**Rozmycie** obejmuje tylko grupy. Domyślnie pomiędzy nimi widać rzeczywiste tło. W Windows 10 dodatkowe okno pod grupami nie przejmuje fokusu ani kliknięć. Jeśli system odrzuci efekt, pozostanie półprzezroczyste tło. Wyłączenie przezroczystości w systemie daje nieprzezroczyste powierzchnie.
+
+Odstępy między modułami pozostają przezroczyste. **Wygląd → Odcień modułów → Kolor okna** zmienia wyłącznie odcień szkła. Po zastąpieniu paska zadań wybierz tryb automatyczny lub kompaktowy i wyłącz autoukrywanie. Smooth sprawdza pięć punktów wzdłuż dolnej krawędzi okna zajmującego całą szerokość. Przy rozbieżnych kolorach zachowuje barwę motywu. Nie zapisuje zrzutów ekranu.
+
+### Air Focus
+
+Wybierz **Wygląd → Air Focus**, aby włączyć monochromatyczne szkło z narożnikami 10 DIP. Na pełnym ekranie zatrzymaj wskaźnik przy dolnej krawędzi. Linia znika przy wysuwaniu paska i powraca po ukryciu ostatniego modułu. Rozmiar okna pozostaje bez zmian. W sekcji Ogólne można osobno wyłączyć pasek w grach.
+
+W trybie **Air Focus** moduły przez 320 ms przesuwają się w dół, zmniejszają wysokość i znikają. Środek pojawia się 70 ms przed bokami. Ukrywanie zaczyna się 450 ms po odsunięciu wskaźnika. Wróć do krawędzi, aby odwrócić ruch.
+
+W sekcji **Ustawienia → Animacje** wybierz moduł lub wszystkie. Ustaw widoczność, efekty pojawiania się i ukrywania, czas trwania oraz opóźnienie. **Glide** wysuwa moduły, **Glass** wyostrza obraz, **Wave** odsłania moduły kolejno, a **Dock** porusza nimi razem. Przycisk **Wypróbuj** pokazuje efekt na pasku. Wyłączenie animacji usuwa też opóźnienia.
+
+![Animacje poszczególnych modułów](docs/images/beta-motion-pl.png)
+
+- **Pasek → Położenie → Odstęp u góry i u dołu**. Przy zastąpieniu paska zadań w trybie automatycznym Smooth tymczasowo rezerwuje miejsce na równe odstępy. Przy skali 150% domyślna wysokość grup to 63 piksele, a odstęp na górze i na dole wynosi po 12 pikseli. Opcja **Windows** zachowuje systemową wysokość paska.
+- Rozmycie działa tylko w grupach paska. Menu są nieprzezroczyste. Listę w menu Start można przewijać gestem na płytce dotykowej lub paskiem przewijania. Kliknięcie wskaźnika języka przełącza układ klawiatury za pomocą Win+Spacja.
+- Dzwonek w menu Start i szybkich ustawieniach otwiera powiadomienia. Kliknij zegar, aby zobaczyć powiadomienia, jasność, głośność i skróty. Przycisk kalendarza otwiera plan dnia, minutnik i odtwarzacz.
+- W menu **Zasilanie** można włączać i wyłączać oszczędzanie baterii po odłączeniu zasilacza. Smooth sprawdza wynik w systemie Windows. Tymczasowe przełączanie korzysta z nieudokumentowanego interfejsu Windows 10 x64 w kompilacjach 19041–19045. Jeśli system odrzuci żądanie, można otworzyć ustawienia baterii.
+- Listę i banery można włączyć w sekcji **Ustawienia → Powiadomienia**. Za zgodą systemu Windows Smooth przechowuje w pamięci do 48 powiadomień. Aby usunąć jedno powiadomienie z centrum akcji systemu Windows, kliknij × na karcie, przeciągnij ją w bok myszą lub przesuń dwoma palcami w lewo albo w prawo na płytce dotykowej obsługującej przewijanie poziome. Kosz w nagłówku usuwa **wszystkie powiadomienia systemu Windows**, również te spoza listy 48 kart. Zamknięcie tymczasowego baneru ukrywa tylko ten baner. Bez dostępu dzwonek otwiera centrum akcji systemu Windows (Win+A). Standardowe powiadomienia Windows odczytuje osobny proces Smooth. Korzysta z prywatnych potoków i kończy pracę po zamknięciu paska lub wyłączeniu funkcji.
+- Jeśli powiadomienia brakuje również w centrum akcji (Win+A), sprawdź ustawienia nadawcy. W aplikacjach z własnymi oknami powiadomień, takich jak Telegram Desktop, wybierz powiadomienia systemu Windows, aby widzieć je na liście w Smooth.
+- W **Pasek → Wskaźniki → Procent baterii** wybierz liczbę w ikonie, obok ikony lub jej ukrycie.
+- W sekcji **Animacje** powiększenie i unoszenie ikon ustawia się osobno.
+
+![Wybór motywu i ustawienia szkła w trybie ciemnym](docs/images/glass-pl.png)
+
+## Podgląd okien i listy szybkiego dostępu
+
+Najedź na ikonę uruchomionej aplikacji i przesuń wskaźnik wzdłuż paska, aby zmienić podgląd. Gdy okna nie mieszczą się w dwóch rzędach, pojawia się przewijana lista. Windows tworzy miniatury w pamięci. Smooth nie zapisuje ich na dysku.
+
+<p align="center"><img width="74%" src="docs/images/window-previews.png" alt="Dwa testowe okna w poprzedniej wersji podglądu"></p>
+<p align="center"><em>Podgląd na żywo z wcześniejszej wersji. W beta.2 obraz okna ma niewielki margines wewnątrz karty.</em></p>
+
+Kliknij prawym przyciskiem myszy aplikację na pasku lub w menu Start, aby wyświetlić [listę szybkiego dostępu systemu Windows](https://learn.microsoft.com/en-us/windows/win32/shell/taskbar-extensions). Aplikacje udostępniają własne elementy i polecenia. Możesz otworzyć folder w Eksploratorze plików, projekt w VS Code lub stronę w Vivaldi. Lista przeglądarki może się różnić od zestawu otwartych kart. Jeśli brakuje obsługiwanych wpisów, pozostają zwykłe polecenia aplikacji.
+
+Smooth pobiera listę przy otwieraniu menu i nie zapisuje własnej historii. Przewijaj kółkiem myszy, gładzikiem lub klawiszami strzałek. Funkcję możesz wyłączyć w sekcji **Ustawienia → Aplikacje → Listy szybkiego dostępu**.
 
 ## Start na środku, szybkie ustawienia po prawej
 
 <p align="center"><img width="59%" src="docs/images/start-pl.png" alt="Ciemne menu Start z wyszukiwaniem lokalnym, przypiętymi programami i listą aplikacji"> <img width="40%" src="docs/images/quick-pl.png" alt="Jasny panel szybkich ustawień z regulacją jasności i głośności"></p>
 
 - **Start.** Przypnij aplikacje, wybierz od czterech do sześciu kolumn i wyłącz wyniki z internetu. Podczas wyszukiwania menu zmienia rozmiar i pozostaje na środku.
+- Po zastąpieniu paska systemu naciśnij **Win**, aby otworzyć lub zamknąć menu Start w Smooth. Aby wrócić do menu Windows, wyłącz opcję **Ustawienia → Start i szukanie → Otwieraj menu Start Smooth klawiszem Win**. Skróty Win+E, Win+Spacja i Alt+Tab nadal obsługuje Windows. Lista zawiera również skróty do witryn i dokumentacji. Liczba wierszy określa, ile z nich widać bez przewijania.
 - **Głośność.** Kliknij głośnik, aby otworzyć suwak. Przewiń kółkiem, z Shift co 1%. Kliknięcie kółkiem wycisza lub włącza dźwięk. Prawy przycisk otwiera mikser.
-- **Ukrywanie.** W sekcji Pasek wybierz „Gdy przeszkadza” lub „Zawsze”. Zatrzymaj wskaźnik przy krawędzi obszaru roboczego. Windows może zachować miejsce na własny pasek.
+- Przeciągaj przypięte aplikacje w menu Start, aby zmienić ich kolejność niezależnie od paska. Klawisz **Esc** anuluje przenoszenie.
+- Kliknij widżet prawym przyciskiem myszy, aby go ukryć. Przywrócisz go w sekcji **Ustawienia → Pasek**.
+- Kliknij tytuł utworu po lewej stronie, aby otworzyć odtwarzacz. Przewijanie, zmiana utworów i wybór źródła zależą od aplikacji. Kliknij utwór prawym przyciskiem i wybierz **Ukryj odtwarzacz na pasku**. Minutnik i banery pozostaną dostępne. Włącz go ponownie w sekcji **Ustawienia → Pasek → Odtwarzacz**.
+- Przeciągnij ikonę z siatki na obszar obok zegara, aby ją przypiąć. Gdy przeciągasz przypiętą ikonę, siatka otwiera się automatycznie. Upuść ikonę na siatce lub strzałce, aby ją ukryć. Można też kliknąć ikonę środkowym przyciskiem myszy lub użyć przycisku w rogu kafelka. Smooth zapisuje wybór we własnym profilu. Przycisk **Windows** otwiera zasobnik systemu z menu aplikacji. Aby używać go domyślnie, wyłącz **Ustawienia → Pasek → Własny zasobnik**.
+- Kliknij ikonę w zasobniku, aby otworzyć aplikację lub listę urządzeń Bluetooth. Prawy przycisk otwiera menu programu. **Ctrl + kliknięcie** wykonuje dwuklik, a **… → Zawsze klikaj dwukrotnie** zapamiętuje ten wybór dla danej ikony. **Shift + prawy przycisk na strzałce** otwiera ukryte ikony systemu Windows.
+
+- **Ukrywanie.** W sekcji Pasek wybierz „Gdy przeszkadza” lub „Zawsze”. Zatrzymaj wskaźnik przy krawędzi obszaru roboczego. Po zastąpieniu paska zadań automatyczne ukrywanie udostępnia jego miejsce zmaksymalizowanym oknom na głównym ekranie do chwili przywrócenia paska. Animacja nie zmienia obszaru roboczego.
 - **Animacje.** Zdecyduj, jak ikony reagują na najechanie kursorem i kliknięcie. Sam pasek pozostaje na miejscu.
 
 <p align="center"><img width="340" src="docs/images/volume-pl.png" alt="Regulacja głośności jednym kliknięciem"></p>
 
-<details>
-<summary><strong>Zobacz ustawienia animacji</strong></summary>
 
-Otwórz **Ustawienia → Animacje** i kliknij **Wypróbuj**, by zobaczyć efekt na ikonie Start. Możesz zmienić prędkość, wyłączyć odbijanie ikon lub wyłączyć wszystkie animacje.
-
-![Ustawienia animacji z wyborem reakcji na kliknięcie i przyciskiem podglądu](docs/images/motion-pl.png)
-
-</details>
-
-_Zrzuty ekranu powstały w aplikacji z użyciem danych przykładowych. Po uruchomieniu za paskiem widać Twój pulpit._
+_Zrzuty ekranu powstały w aplikacji z użyciem danych przykładowych._
 
 ## Uruchomienie obok paska Windows
 
@@ -57,12 +152,12 @@ Jeśli po zamknięciu programu pasek Windows pozostaje ukryty, wykonaj `.\Smooth
 
 ## Zakres testów
 
-Aplikację sprawdzono w Windows 10 Pro 21H2 x64, kompilacja 19044, w rozdzielczości 2560 × 1600 przy skali 150%. Zastępowanie działa tylko na głównym ekranie. Klawisz Win i skrót Alt+Tab nadal obsługuje Windows. Wybudzanie ze snu, gry w trybie pełnoekranowym i monitory z różnymi skalami wymagają dalszych testów.
+Aplikację sprawdzono w Windows 10 Pro 21H2 x64, kompilacja 19044, w rozdzielczości 2560 × 1600 przy skali 150%. Zastępowanie działa tylko na głównym ekranie. Skróty z klawiszem Win i Alt+Tab nadal obsługuje Windows. Wybudzanie ze snu, gry w trybie pełnoekranowym i monitory z różnymi skalami wymagają dalszych testów.
 
 [Kompilacja i testy](CONTRIBUTING.md) · [Zmiany](CHANGELOG.md) · [Przywracanie paska](PORTABLE.md)
 
 ## Autorzy i licencja
 
-To niezależny fork [Smooth v0.5.0](https://github.com/fursonek/smooth/tree/v0.5.0). Autorami oryginału są **fursonek i pozostali współtwórcy Smooth**. Zmiany dla Windows 10 z 27 grudnia 2026 r. udostępniono na licencji [GPL-3.0-only](LICENSE), bez gwarancji. Biblioteki `compose`, `motion` i `shapes` zachowują licencje MIT lub Apache-2.0 do wyboru.
+To niezależny fork [Smooth v0.5.0](https://github.com/fursonek/smooth/tree/v0.5.0). Autorami oryginału są **fursonek i pozostali współtwórcy Smooth**. Zmiany dla Windows 10 z 27–28 grudnia 2026 r. udostępniono na licencji [GPL-3.0-only](LICENSE), bez gwarancji. Biblioteki `compose`, `motion` i `shapes` zachowują licencje MIT lub Apache-2.0 do wyboru.
 
 Dane pogodowe dostarcza [Open-Meteo](https://open-meteo.com/) na licencji [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Windows jest znakiem towarowym firmy Microsoft. Projekt nie jest powiązany z firmą Microsoft.

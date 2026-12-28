@@ -12,13 +12,34 @@ pub const MARGIN: f32 = 8.0;
 /// The strip kept free for the bar.
 pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
 
+/// Total desired height, in physical pixels. Explorer reserves only the
+/// difference from its own taskbar. Floating and auto-hide never resize windows.
+pub fn requested_height(bar: &smooth_core::config::Bar, scale: f32) -> i32 {
+    if bar.fit_taskbar && bar.float_on_desktop && bar.edge == Edge::Bottom && bar.hide == smooth_core::config::Hide::Never && bar.window_gap > 0 {
+        (bar::H * scale).round() as i32 + 2 * (f32::from(bar.window_gap) * scale).round() as i32
+    } else {
+        0
+    }
+}
+
 /// A Windows taskbar is usually shorter than the floating preview. Preserve
 /// the configured DPI of popups and text, and fit only the resting row.
-pub fn bar_metrics(ctx: Ctx) -> (f32, f32) {
-    let Some(strip) = ctx.strip else { return (bar::H, MARGIN) };
-    // Keep an equal visible gap on the four outer edges even on short taskbars.
-    let height = (strip - 8.0).clamp(28.0, bar::H).min(strip);
-    (height, ((strip - height) / 2.0).clamp(0.0, MARGIN))
+pub fn bar_metrics(st: &State, ctx: Ctx) -> (f32, f32) {
+    // Compact mode is useful in preview too, where Explorer owns its real strip.
+    let settings = &st.cfg.bar;
+    let Some(strip) = ctx.strip.or_else(|| settings.compact().then_some(40.0)) else {
+        return (bar::H, f32::from(settings.edge_gap));
+    };
+    // Equal top and bottom gaps even when the real strip is shorter
+    // than requested, or the desktop uses a fractional scale.
+    let max_height = if settings.compact() { 32.0 } else { bar::H };
+    let height = (strip - 8.0).clamp(28.0, max_height).min(strip);
+    (height, (strip - height) * 0.5)
+}
+
+/// Horizontal margins must not collapse when the reserved Windows strip is short.
+pub fn side_gap(st: &State, ctx: Ctx) -> f32 {
+    f32::from(st.cfg.bar.side_gap).min((ctx.w * 0.05).max(MARGIN))
 }
 
 /// On unusually small taskbars the requested scale can leave less room
@@ -29,23 +50,143 @@ pub fn fit_scale(preferred: f32, free_px: Option<f32>) -> (f32, Option<f32>) {
     (scale, Some(px / scale))
 }
 
-fn tallest(st: &State, ctx: Ctx) -> f32 {
-    let (h, gap) = bar_metrics(ctx);
-    gap + if bar::pill_height(st) > bar::H { bar::pill_height(st) } else { h }
+pub(crate) fn tallest(st: &State, ctx: Ctx) -> f32 {
+    let (h, gap) = bar_metrics(st, ctx);
+    gap + h
 }
 
 /// Keep Start and its apps centred on the display, independently of the clock,
 /// media title or performance indicators. Reserve equal space on both sides.
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
+    let mut row = islands_for(st, sh, ctx, grown, st.bar_order(ctx.monitor), &mut Measurements::new(st, *ctx));
+    if st.cfg.bar.module_enabled(Island::Pill) && !matches!(grown, Some((Island::Pill, _))) {
+        if let Some(activity) = st.notice(ctx.monitor) {
+            place_notice(st, sh, *ctx, &mut row, activity == crate::state::Pill::Toast);
+        }
+    }
+    row
+}
+
+/// Space once the resting player has lent its position to a short-lived
+/// notification. Never move a target under the cursor to make room.
+pub fn notice_lane(st: &State, ctx: Ctx, minimum: f32, items: impl Iterator<Item = (Island, Rect)>) -> (f32, f32) {
+    let margin = side_gap(st, ctx);
+    let mut start = margin;
+    let mut end = ctx.w - margin;
+    let mut previous = None;
+    for (i, r) in items {
+        match i {
+            Island::Pill => previous = Some((start, end)),
+            Island::Apps | Island::Tray | Island::Status => end = end.min(r.x - GAP),
+            _ => start = start.max(r.right() + GAP),
+        }
+        if i != Island::Pill {
+            if let Some((x, stop)) = &mut previous {
+                if r.x >= *x {
+                    *stop = stop.min(r.x - GAP);
+                }
+            }
+        }
+    }
+    if let Some((x, stop)) = previous {
+        if stop - x >= minimum || stop - x >= end - start {
+            return (x, stop - x);
+        }
+    }
+    (start, end - start)
+}
+
+fn place_notice(st: &State, sh: &Shared, ctx: Ctx, placed: &mut Vec<(Island, Rect)>, banner: bool) {
+    let (w, h) = bar::size(st, sh, ctx, Island::Pill);
+    if w <= 0.0 {
+        return;
+    }
+    let bottom = st.cfg.bar.edge == Edge::Bottom;
+    let margin = side_gap(st, ctx);
+    let minimum = if banner { bar::MIN_BANNER } else { w };
+    let (x, room) = notice_lane(st, ctx, minimum, placed.iter().copied());
+    let r = if room >= minimum {
+        let gap = bar_metrics(st, ctx).1;
+        rect(x, if bottom { ctx.h - gap - h } else { gap }, w.min(room.floor()), h)
+    } else {
+        let width = w.min((ctx.w - margin * 2.).max(1.));
+        let x = if ctx.w < 700.0 { (ctx.w - width) * 0.5 } else { margin };
+        let inset = popup_inset(st, ctx);
+        rect(x, if bottom { ctx.h - inset - h } else { inset }, width, h)
+    };
+    placed.retain(|(kind, _)| *kind != Island::Pill);
+    let index = placed.partition_point(|(_, item)| item.x < r.x);
+    placed.insert(index, (Island::Pill, r));
+}
+
+/// A notification can appear alone while both sides of the dock are hidden.
+/// Use its own width in that state, even on a narrow portrait monitor on
+/// which the full row could not show the activity module at all.
+pub fn centre_activity(st: &State, sh: &Shared, ctx: Ctx, placed: &mut Vec<(Island, Rect)>) {
+    if !st.cfg.bar.module_enabled(Island::Pill) || st.pill(ctx.monitor) == crate::state::Pill::Idle {
+        return;
+    }
+    let (h, gap) = bar_metrics(st, ctx);
+    let width = bar::size(st, sh, ctx, Island::Pill).0.min((ctx.w - 2.0 * side_gap(st, ctx)).max(1.0));
+    if width <= 0.0 {
+        return;
+    }
+    let y = if st.cfg.bar.edge == Edge::Bottom { ctx.h - gap - h } else { gap };
+    let frame = rect(((ctx.w - width) * 0.5).round(), y, width, h);
+    if let Some((_, b)) = placed.iter_mut().find(|p| p.0 == Island::Pill) {
+        *b = frame;
+    } else {
+        placed.push((Island::Pill, frame));
+    }
+}
+
+/// Only run when opening a panel menu. A disabled widget never reappears
+/// here. Keep the order of the editor and use this monitor's actual budget.
+pub fn overflow_widgets(st: &State, sh: &Shared, mut ctx: Ctx) -> Vec<Island> {
+    let placed = islands(st, sh, &mut ctx, None);
+    st.bar_order(ctx.monitor).iter().copied().filter(|i| smooth_core::config::Bar::WIDGETS.contains(i) && !st.cfg.bar.hidden_modules.contains(i) && !placed.iter().any(|(v, _)| v == i)).collect()
+}
+
+/// Share measured text and the task count between all forecasts in a
+/// single settings paint. Never reuse this across monitors or frames.
+pub struct Measurements {
+    count: usize,
+    widths: [Option<f32>; Island::ALL.len()],
+}
+
+impl Measurements {
+    pub fn new(st: &State, ctx: Ctx) -> Self {
+        Self { count: st.task_count_on(ctx.monitor), widths: [None; Island::ALL.len()] }
+    }
+
+    /// The optional "compact widgets" forecast only remeasures the left widgets.
+    pub fn narrow(&self, st: &State, sh: &Shared, mut ctx: Ctx) -> Vec<(Island, Rect)> {
+        let mut sizes = Self { count: self.count, widths: self.widths };
+        for i in smooth_core::config::Bar::WIDGETS {
+            if st.bar_order(ctx.monitor).contains(&i) {
+                sizes.widths[i as usize] = Some(bar::narrow_width(st, sh, ctx, i));
+            }
+        }
+        let order = st.editor_order(ctx.monitor);
+        islands_for(st, sh, &mut ctx, None, &order, &mut sizes)
+    }
+}
+
+/// The settings editor uses the same placement rules, including app overflow,
+/// media events and the actual measured width of the clock.
+pub fn islands_for(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>, order: &[Island], measured: &mut Measurements) -> Vec<(Island, Rect)> {
     use Island::*;
+    let mut width =
+        |i: Island| *measured.widths[i as usize].get_or_insert_with(|| if i == Pill && !matches!(grown, Some((Pill, _))) { bar::resting_width(st, sh, *ctx) } else { bar::size(st, sh, *ctx, i).0 });
     let mut left = Vec::new();
     let mut right = Vec::new();
-    let mut status = Item { kind: Status, w: bar::size(st, sh, *ctx, Status).0 };
-    for &kind in &st.cfg.bar.order {
-        if matches!(kind, Apps | Status) || kind == Pill && st.pill() == crate::state::Pill::Idle && !matches!(grown, Some((Pill, _))) {
+    let shown = |kind| !st.cfg.bar.hidden_modules.contains(&kind) || matches!(grown, Some((i,_)) if i == kind);
+    let mut status = Item { kind: Status, w: width(Status) };
+    for &kind in order {
+        if !shown(kind) || matches!(kind, Apps | Status) {
             continue;
         }
-        let item = Item { kind, w: bar::size(st, sh, *ctx, kind).0 };
+        let item = Item { kind, w: width(kind) };
         if item.w > 0.0 {
             if kind == Tray {
                 right.push(item);
@@ -54,19 +195,40 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
             }
         }
     }
-    let count = st.tasks_on(ctx.monitor).len();
-    let (height, margin) = bar_metrics(*ctx);
-    let start = height;
+    let count = if shown(Apps) { measured.count } else { 0 };
+    let (height, vertical) = bar_metrics(st, *ctx);
+    let margin = side_gap(st, *ctx);
+    let start = if shown(Apps) { bar::dock_span(height, &st.cfg.bar) } else { 0.0 };
     let usable = (ctx.w - margin * 2.0).max(0.0);
     let extent = |items: &[Item<Island>]| items.iter().map(|p| p.w + GAP).sum::<f32>();
     // Leave room for Start and the overflow button even on a narrow portrait display.
     let minimum = start + if count > 0 { st.cfg.bar.slot_width() } else { 0.0 };
     status.w = status.w.min((usable - minimum - GAP).max(1.0));
-    right.push(status);
+    if shown(Status) {
+        right.push(status);
+    }
+    // Reserve room for the centre and the clock first. Keep scanning the
+    // left column after an oversized widget: a smaller one may still fit.
+    let target = start + st.cfg.bar.slot_width() * count.min(7) as f32;
+
+    if right.len() == 1 {
+        let clock = extent(&right);
+        let budget = ((usable - target) * 0.5).max(clock).min(usable - clock - minimum);
+        let mut free = budget - left.iter().filter(|i| i.kind.fixed()).map(|i| i.w + GAP).sum::<f32>();
+        left.retain(|i| {
+            if i.kind.fixed() {
+                return true;
+            }
+            if i.w + GAP > free {
+                return false;
+            }
+            free -= i.w + GAP;
+            true
+        });
+    }
     let room = loop {
         let (l, r) = (extent(&left), extent(&right));
         let symmetric = usable - 2.0 * l.max(r);
-        let target = start + st.cfg.bar.slot_width() * count.min(7) as f32;
         if symmetric >= target {
             break symmetric;
         }
@@ -96,7 +258,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         }
     };
     ctx.apps = fit_apps(count, st.cfg.bar.slot_width(), start, room);
-    let app_w = bar::size(st, sh, *ctx, Apps).0;
+    let app_w = (start + st.cfg.bar.slot_width() * (ctx.apps + usize::from(ctx.apps < count)) as f32).ceil();
     let lo = margin + extent(&left);
     let hi = ctx.w - margin - extent(&right) - app_w;
     let app_x = ((ctx.w - app_w) * 0.5).clamp(lo, hi.max(lo));
@@ -106,7 +268,9 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         placed.push(Placed { kind: item.kind, x, w: item.w });
         x += item.w + GAP;
     }
-    placed.push(Placed { kind: Apps, x: app_x, w: app_w });
+    if shown(Apps) {
+        placed.push(Placed { kind: Apps, x: app_x, w: app_w });
+    }
     x = ctx.w - margin - extent(&right) + GAP;
     for item in right {
         placed.push(Placed { kind: item.kind, x, w: item.w });
@@ -132,11 +296,11 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         .into_iter()
         .map(|p| {
             let h = match grown {
-                Some((i, s)) if i == p.kind => s.1.min(ctx.h - 2.0 * margin),
-                _ if p.kind == Pill && bar::pill_height(st) > bar::H => bar::pill_height(st),
+                Some((i, s)) if i == p.kind => s.1.min(ctx.h - 2.0 * vertical),
+
                 _ => height,
             };
-            (p.kind, rect(p.x, if bottom { ctx.h - margin - h } else { margin }, p.w, h))
+            (p.kind, rect(p.x, if bottom { ctx.h - vertical - h } else { vertical }, p.w, h))
         })
         .collect()
 }
@@ -147,7 +311,7 @@ fn popup_inset(st: &State, ctx: Ctx) -> f32 {
 
 /// Use the same height budget for Start's grid and its final surface.
 pub fn panel_height(st: &State, ctx: Ctx) -> f32 {
-    let reserved = if st.cfg.bar.floating_panels { popup_inset(st, ctx) + MARGIN } else { bar_metrics(ctx).1 * 2.0 };
+    let reserved = if st.cfg.bar.floating_panels { popup_inset(st, ctx) + MARGIN } else { bar_metrics(st, ctx).1 * 2.0 };
     (ctx.h - reserved).max(1.0)
 }
 
@@ -170,11 +334,24 @@ pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect 
     let y = if st.cfg.bar.edge == Edge::Bottom { from.y.min(bottom + 3.0) - gap - s.1 } else { from.bottom().max(tallest(st, ctx) - 3.0) + gap };
     rect(x, y.clamp(MARGIN, (ctx.h - s.1 - MARGIN).max(MARGIN)), s.0, s.1)
 }
+/// Anchor a bar hint to its symbol and to the outer edge of the row.
+pub fn tooltip(st: &State, ctx: Ctx, mut from: Rect, size: (f32, f32)) -> Rect {
+    let (h, gap) = bar_metrics(st, ctx);
+    let y = if st.cfg.bar.edge == Edge::Bottom { ctx.h - gap - h } else { gap };
+    if (from.cy() - (y + h / 2.0)).abs() < 1.0 {
+        from.y = y;
+        from.h = h;
+    }
+    let width = size.0.min((ctx.w - MARGIN * 2.0).max(1.0));
+    above(st, ctx, from, (width, size.1), GAP)
+}
+
 /// A menu at a point: beside the pointer, or next to the bar, never off the screen.
 pub fn at(st: &State, ctx: Ctx, x: f32, y: f32, s: (f32, f32)) -> Rect {
     let bottom = st.cfg.bar.edge == Edge::Bottom;
-    if if bottom { y > ctx.h - STRIP } else { y < STRIP } {
-        return above(st, ctx, rect(x, if bottom { ctx.h - STRIP } else { STRIP }, 0.0, 0.0), s, 4.0);
+    let strip = tallest(st, ctx) + 4.0;
+    if if bottom { y > ctx.h - strip } else { y < strip } {
+        return above(st, ctx, rect(x, if bottom { ctx.h - strip } else { strip }, 0.0, 0.0), s, 4.0);
     }
     let top = if y + s.1 > ctx.h - MARGIN { y - s.1 } else { y };
     rect(x.clamp(MARGIN, (ctx.w - s.0 - MARGIN).max(MARGIN)), top.clamp(MARGIN, (ctx.h - s.1 - MARGIN).max(MARGIN)), s.0, s.1)
@@ -183,17 +360,171 @@ pub fn middle(ctx: Ctx, s: (f32, f32)) -> Rect {
     rect(((ctx.w - s.0) / 2.0).round(), ((ctx.h - s.1) / 2.0 - 12.0).max(MARGIN).round(), s.0, s.1)
 }
 
+/// Keep the editor still when the gap changes, with the largest normal row
+/// fully visible even on short screens. A temporary toast may be taller.
+pub fn settings(st: &State, ctx: Ctx, s: (f32, f32)) -> Rect {
+    let mut r = middle(ctx, s);
+    let room = bar::H + 32.0 + MARGIN;
+    r.y = match st.cfg.bar.edge {
+        Edge::Bottom => r.y.min(ctx.h - room - s.1).max(MARGIN),
+        Edge::Top => r.y.max(room).min(ctx.h - s.1 - MARGIN),
+    };
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use smooth_compose::Gfx;
     fn screen(w: f32, h: f32) -> (Ctx, State) {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let look = smooth_platform::util::SystemLook::preview(true);
         (Ctx { strip: None, apps: 0, monitor: 0, w, h }, State::new(Default::default(), look))
     }
     fn shared() -> Shared {
         Gfx::fonts().unwrap()
     }
+    #[test]
+    fn primary_only_alerts_do_not_cost_space_or_expire_due_to_a_secondary_display() {
+        let sh = shared();
+        let (mut second, mut st) = screen(1024., 768.);
+        st.main = 12;
+        second.monitor = 7;
+        st.monitor = second.monitor;
+        st.cfg.bar.all_screens = true;
+        st.cfg.alerts.banners_on_main = true;
+        let idle = islands(&st, &sh, &mut second, None);
+        let sample = st.banner_sample().unwrap();
+        st.toast = Some(sample);
+        assert!(st.can_deliver_on(12, false, None));
+        assert!(st.can_deliver_on(12, true, Some(12)));
+        assert!(!st.can_deliver_on(12, true, Some(7)));
+        assert!(!st.can_deliver_on(7, false, Some(7)));
+        assert_eq!(islands(&st, &sh, &mut second, None), idle);
+        let mut alone = vec![];
+        centre_activity(&st, &sh, second, &mut alone);
+        assert!(alone.is_empty());
+        assert_eq!(st.pill(12), crate::state::Pill::Toast);
+        st.main = 7;
+        assert!(st.can_deliver_on(7, false, None));
+        assert_eq!(st.pill(7), crate::state::Pill::Toast);
+        assert_eq!(st.pill(12), crate::state::Pill::Idle);
+        st.cfg.alerts.banners_on_main = false;
+        assert_eq!(st.pill(12), crate::state::Pill::Toast);
+    }
+
+    #[test]
+    fn temporary_readouts_never_move_an_application_or_other_widget() {
+        use std::time::{Duration, Instant};
+        let sh = shared();
+        let other = |items: &[(Island, Rect)]| items.iter().copied().filter(|(i, _)| *i != Island::Pill).collect::<Vec<_>>();
+        for width in [320., 360., 480., 640., 720., 900., 1024., 1280., 1366., 1706.667, 2048.] {
+            let (mut ctx, mut st) = screen(width, 768.);
+            st.tasks = (0..24).map(|i| smooth_core::tasks::Task { id: format!("item{i}"), windows: vec![], pinned: true }).collect();
+            st.cfg.bar.order = vec![Island::Cpu, Island::Pill, Island::Memory, Island::Apps, Island::Status];
+            let mut sample = st.banner_sample().unwrap();
+            sample.note.body = "example ".repeat(120);
+            for timer in [false, true] {
+                st.timer = timer.then(|| crate::state::Timer { total: 300, ends: Instant::now() + Duration::from_secs(300), paused: None, focus: false });
+                for edge in [Edge::Top, Edge::Bottom] {
+                    st.cfg.bar.edge = edge;
+                    for strip in [None, Some(28.), Some(40.), Some(68.)] {
+                        ctx.strip = strip;
+                        let base = islands(&st, &sh, &mut ctx, None);
+                        let app_count = ctx.apps;
+                        st.toast = Some(sample.clone());
+                        for volume in [false, true] {
+                            st.volume_until = volume.then(|| Instant::now() + Duration::from_secs(60));
+                            let row = islands(&st, &sh, &mut ctx, None);
+                            assert_eq!(other(&row), other(&base));
+                            assert_eq!(ctx.apps, app_count);
+                            let mut notices = row.iter().filter(|(i, _)| *i == Island::Pill);
+                            let r = notices.next().unwrap().1;
+                            assert!(notices.next().is_none());
+                            assert!(volume || r.w >= bar::MIN_BANNER);
+                            assert!(r.x >= 0. && r.right() <= width && r.y >= 0. && r.bottom() <= ctx.h);
+                            for (_, item) in other(&row) {
+                                assert!(
+                                    item.right() + GAP <= r.x + 0.01 || r.right() + GAP <= item.x + 0.01 || item.bottom() + GAP <= r.y || r.bottom() + GAP <= item.y,
+                                    "overlap {item:?} {r:?} width={width}"
+                                );
+                            }
+                        }
+                        st.toast = None;
+                        st.volume_until = None;
+                        assert_eq!(base, islands(&st, &sh, &mut ctx, None));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_notification_still_shows_while_the_remaining_bar_is_hidden() {
+        use crate::state::{To, Toast};
+        let sh = shared();
+        for width in [320., 360., 480., 680., 1366.] {
+            let (mut ctx, mut st) = screen(width, 768.);
+            let note = smooth_platform::notify::Note { id: 8, app: "Chat".into(), aumid: "demo".into(), title: "test".into(), body: "long ".repeat(120), at: 1, revision: 1, face: None, link: None };
+            st.toast = Some(Toast { note, until: std::time::Instant::now() + std::time::Duration::from_secs(60), to: To::Sender });
+            for edge in [Edge::Top, Edge::Bottom] {
+                st.cfg.bar.edge = edge;
+                let mut row = islands(&st, &sh, &mut ctx, None);
+                if width == 320. {
+                    let pill = row.iter().find(|(i, _)| *i == Island::Pill).unwrap().1;
+                    assert!(row.iter().all(|(i, r)| *i == Island::Pill || r.bottom() + GAP <= pill.y || pill.bottom() + GAP <= r.y));
+                }
+                centre_activity(&st, &sh, ctx, &mut row);
+                let mut items = row.iter().filter(|(i, _)| *i == Island::Pill);
+                let r = items.next().unwrap().1;
+                assert!(items.next().is_none());
+                assert!((r.cx() - width / 2.).abs() <= 0.5);
+                assert!(r.x >= side_gap(&st, ctx) - 0.5 && r.right() <= width - side_gap(&st, ctx) + 0.5);
+                assert_eq!(r.y < ctx.h / 2., edge == Edge::Top);
+            }
+            st.cfg.bar.show_module(Island::Pill, false);
+            let mut row = vec![];
+            centre_activity(&st, &sh, ctx, &mut row);
+            assert!(row.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_enabled_unplaced_widgets_go_to_the_menu() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(560., 600.);
+        st.cfg.bar.show_module(Island::Memory, true);
+        st.cfg.bar.show_module(Island::Disk, true);
+        st.cfg.bar.show_module(Island::Cpu, false);
+        st.cfg.bar.show_module(Island::Network, true);
+        let narrow = overflow_widgets(&st, &sh, ctx);
+        assert!(!narrow.is_empty() && !narrow.contains(&Island::Cpu));
+        for w in [480., 720., 920., 1366., 3840.] {
+            ctx.w = w;
+            let hidden = overflow_widgets(&st, &sh, ctx);
+            let live = islands(&st, &sh, &mut ctx, None);
+            for item in [Island::Disk, Island::Network, Island::Memory] {
+                assert_ne!(hidden.contains(&item), live.iter().any(|(i, _)| *i == item));
+            }
+            if w == 3840. {
+                assert!(hidden.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_module_has_no_reserved_slot_or_click_target() {
+        let (mut ctx, mut st) = screen(1366.0, 768.0);
+        let sh = shared();
+        st.cfg.bar.show_module(Island::Status, false);
+        let v = islands(&st, &sh, &mut ctx, None);
+        assert!(!v.iter().any(|e| e.0 == Island::Status));
+        assert_eq!(v.iter().find(|e| e.0 == Island::Apps).unwrap().1.cx(), ctx.w / 2.0);
+        st.cfg.bar.show_module(Island::Apps, false);
+        let v = islands(&st, &sh, &mut ctx, None);
+        assert!(v.iter().any(|e| e.0 == Island::Status));
+        assert!(!v.iter().any(|e| e.0 == Island::Apps));
+    }
+
     #[test]
     fn tray_only_takes_space_for_visible_pins() {
         let sh = shared();
@@ -270,7 +601,7 @@ mod tests {
             let r = popover(&st, ctx, None, size);
             assert_eq!((r.w, r.h), size);
             assert_eq!(r.cx(), ctx.w / 2.0);
-            assert_eq!(r.bottom(), ctx.h - MARGIN - bar::PILL_H - 10.0);
+            assert_eq!(r.bottom(), ctx.h - f32::from(st.cfg.bar.edge_gap) - bar::PILL_H - 10.0);
         }
     }
     #[test]
@@ -285,10 +616,44 @@ mod tests {
                 assert!(v.iter().any(|i| i.0 == must), "{must:?} on {w}");
             }
             let (first, last) = (v[0].1, v[v.len() - 1].1);
-            assert!(first.x >= MARGIN && (w - MARGIN - last.right()).abs() <= 1.0, "{first:?} {last:?} on {w}");
+            assert!(first.x >= MARGIN && (w - side_gap(&st, ctx) - last.right()).abs() <= 1.0, "{first:?} {last:?} on {w}");
             assert!(v.windows(2).all(|p| p[0].1.right() + GAP <= p[1].1.x));
         }
     }
+    #[test]
+    fn even_the_largest_start_and_tray_buttons_fit_the_available_row() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(320.0, 780.0);
+        st.cfg.bar.slot = 48;
+        st.cfg.bar.icon_size = 32.0;
+        st.cfg.bar.hover_zoom = 20;
+        st.cfg.bar.magnify = true;
+        st.cfg.bar.side_gap = 32;
+        st.cfg.bar.show_language = true;
+        st.cfg.bar.show_volume = true;
+        st.input_language.1 = "ENG".into();
+        st.battery = Some(smooth_platform::power::Battery { plugged: true, charging: false, saver: false, minutes: None, percent: 100 });
+        st.promoted = (0..5).map(|id| format!("p{id}")).collect();
+        st.tasks = (0..12).map(|i| smooth_core::tasks::Task { id: format!("item{i}"), windows: vec![], pinned: true }).collect();
+        for width in [320., 328., 352., 360., 384., 400., 410., 440., 480., 560., 600., 720., 870., 1024., 1280., 1706.667] {
+            ctx.w = width;
+            for strip in [None, Some(28.0), Some(40.0)] {
+                ctx.strip = strip;
+                for format in [smooth_core::config::Clock::H12, smooth_core::config::Clock::H24] {
+                    st.cfg.general.clock = format;
+                    for hour in [8, 11, 12, 16, 20] {
+                        st.now = st.today().at(hour * 60 + 59);
+                        let row = islands(&st, &sh, &mut ctx, None);
+                        let expected = bar::size(&st, &sh, ctx, Island::Status);
+                        let status = row.iter().find(|p| p.0 == Island::Status).unwrap().1;
+                        assert!(expected.0 <= status.w + 0.1, "{width} {strip:?} {format:?} {hour}: {expected:?} vs {status:?}");
+                        assert!(row.windows(2).all(|p| p[0].1.right() + GAP <= p[1].1.x + 0.01));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn apps_and_status_keep_their_anchors_across_widths_and_dpi() {
         let sh = shared();
@@ -302,13 +667,13 @@ mod tests {
                     let apps = v.iter().find(|p| p.0 == Island::Apps).unwrap().1;
                     let status = v.last().unwrap();
                     assert_eq!(status.0, Island::Status);
-                    assert!((w - status.1.right() - MARGIN).abs() < 0.01);
+                    assert!((w - status.1.right() - side_gap(&st, ctx)).abs() < 0.01);
                     assert!(v.iter().all(|(i, r)| *i != Island::Pill && r.cy() == apps.cy() && r.x >= MARGIN));
                     assert!(v.windows(2).all(|p| p[0].1.right() + GAP <= p[1].1.x + 0.01), "{w} {count} {v:?}");
                     if w >= 600.0 {
                         assert!((apps.cx() - w / 2.0).abs() <= 0.51, "{w} {count} {v:?}");
                     }
-                    assert_eq!(apps.w, bar::H + st.cfg.bar.slot_width() * (ctx.apps + usize::from(ctx.apps < count)) as f32);
+                    assert_eq!(apps.w, bar::dock_span(bar::H, &st.cfg.bar) + st.cfg.bar.slot_width() * (ctx.apps + usize::from(ctx.apps < count)) as f32);
                 }
             }
         }
@@ -327,7 +692,44 @@ mod tests {
         }
         let (mut ctx, _) = screen(1706.667, 1066.667);
         ctx.strip = Some(40.0);
-        assert_eq!(bar_metrics(ctx), (32.0, 4.0));
+        let mut st = screen(1706.667, 1066.667).1;
+        assert_eq!(requested_height(&st.cfg.bar, 1.5), 0);
+        st.cfg.bar.hide = smooth_core::config::Hide::Never;
+        assert_eq!(bar_metrics(&st, ctx), (32.0, 4.0));
+        assert_eq!(requested_height(&st.cfg.bar, 1.5), 87);
+        ctx.strip = Some(58.0);
+        assert_eq!(bar_metrics(&st, ctx), (42.0, 8.0));
+        st.cfg.bar.window_gap = 0;
+        assert_eq!(requested_height(&st.cfg.bar, 1.5), 0);
+        st.cfg.bar.window_gap = 12;
+        st.cfg.bar.fitted(false);
+        assert_eq!(requested_height(&st.cfg.bar, 1.5), 0);
+        st.cfg.bar.floating();
+        assert_eq!(requested_height(&st.cfg.bar, 1.5), 0);
+        st.cfg.bar.fitted(true);
+        st.cfg.bar.hide = smooth_core::config::Hide::Covered;
+        assert_eq!(requested_height(&st.cfg.bar, 1.5), 0);
+    }
+
+    #[test]
+    fn tooltips_use_the_icon_centre_and_a_common_vertical_gap() {
+        let (mut ctx, mut st) = screen(1706.667, 1066.667);
+        ctx.strip = Some(58.0);
+        for edge in [Edge::Top, Edge::Bottom] {
+            st.cfg.bar.edge = edge;
+            let y = if edge == Edge::Top { 8.0 } else { ctx.h - 50.0 };
+            for height in [17.0, 28.0, 30.0, 35.0, 42.0] {
+                let key = rect(761.0, y + 21.0 - height / 2.0, 31.0, height);
+                let tip = tooltip(&st, ctx, key, (111.0, 30.0));
+                assert!((tip.cx() - key.cx()).abs() < 0.01);
+                let separation = if edge == Edge::Top { tip.y - y - 42.0 } else { y - tip.bottom() };
+                assert!((separation - GAP).abs() < 0.01);
+                for x in [0.0, ctx.w - key.w] {
+                    let placed = tooltip(&st, ctx, rect(x, key.y, key.w, height), (430.0, 30.0));
+                    assert!(placed.x >= MARGIN && placed.right() <= ctx.w - MARGIN + 0.01);
+                }
+            }
+        }
     }
 
     #[test]
@@ -336,16 +738,16 @@ mod tests {
         for width in [540.0, 1280.0, 1706.667] {
             let (mut ctx, mut st) = screen(width, 900.0);
             st.cfg.bar.order = vec![Island::Cpu, Island::Apps, Island::Status];
-            for strip in [None, Some(28.0), Some(40.0), Some(32.0), Some(46.0), Some(58.0)] {
+            for strip in [None, Some(28.0), Some(40.0), Some(32.0), Some(46.0), Some(58.0), Some(66.0)] {
                 ctx.strip = strip;
-                let (height, gap) = bar_metrics(ctx);
+                let (height, gap) = bar_metrics(&st, ctx);
                 for edge in [Edge::Bottom, Edge::Top] {
                     st.cfg.bar.edge = edge;
                     let row = islands(&st, &sh, &mut ctx, None);
                     let status = row.last().unwrap().1;
-                    assert!((width - status.right() - gap).abs() < 0.01);
+                    assert!((width - status.right() - side_gap(&st, ctx)).abs() < 0.01);
                     if let Some((_, cpu)) = row.iter().find(|p| p.0 == Island::Cpu) {
-                        assert_eq!(cpu.x, gap);
+                        assert_eq!(cpu.x, side_gap(&st, ctx));
                     }
                     assert!((if edge == Edge::Bottom { ctx.h - status.bottom() } else { status.y } - gap).abs() < 0.01);
                     assert_eq!(status.h, height);
@@ -380,7 +782,28 @@ mod tests {
             }
         }
         ctx.strip = None;
-        assert_eq!(bar_metrics(ctx), (bar::H, MARGIN));
+        assert_eq!(bar_metrics(&st, ctx), (bar::H, f32::from(st.cfg.bar.edge_gap)));
+    }
+
+    #[test]
+    fn editor_stays_clear_of_both_edges_while_adjusting_the_gap() {
+        let sh = shared();
+        for height in [440.0, 550.0, 768.0, 1066.667] {
+            let (mut ctx, mut st) = screen(1200.0, height);
+            let size = (880.0, (height - 90.0).min(646.0));
+            for edge in [Edge::Top, Edge::Bottom] {
+                st.cfg.bar.edge = edge;
+                let sheet = settings(&st, ctx, size);
+                assert!(sheet.y >= MARGIN && sheet.bottom() <= ctx.h - MARGIN);
+                for gap in [8, 12, 16, 24, 32] {
+                    st.cfg.bar.edge_gap = gap;
+                    assert_eq!(settings(&st, ctx, size), sheet);
+                    for (_, r) in islands(&st, &sh, &mut ctx, None) {
+                        assert!(r.bottom() + MARGIN <= sheet.y || sheet.bottom() + MARGIN <= r.y);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

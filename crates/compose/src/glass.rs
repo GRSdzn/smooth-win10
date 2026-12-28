@@ -34,17 +34,28 @@ pub enum Backdrop {
     Live,
     /// The wallpaper, blurred once. Placed at the origin of the overlay.
     Wallpaper(CompositionBrush),
+    /// Real compositor alpha, including on Windows 10 without host backdrop brushes.
+    Clear,
     Solid,
 }
 
 pub struct GlassStyle {
     pub backdrop: Backdrop,
+    pub tint_rgb: Option<u32>,
     blur_radius: f32,
 }
 
 impl GlassStyle {
+    pub fn with_blur(&self, percent: u8) -> Self {
+        Self {
+            backdrop: if percent == 0 { Backdrop::Clear } else { self.backdrop.clone() },
+            tint_rgb: self.tint_rgb,
+            blur_radius: (self.blur_radius * f32::from(percent.min(100)) / 57.0).clamp(0.0, 100.0),
+        }
+    }
+
     pub fn new(backdrop: Backdrop, scale: f32) -> Self {
-        Self { backdrop, blur_radius: 20.0 * scale }
+        Self { backdrop, tint_rgb: None, blur_radius: 20.0 * scale }
     }
 }
 
@@ -74,6 +85,7 @@ pub struct Glass {
     fade_until: Cell<Option<Instant>>,
     /// Blurs what other glass of the same window shows underneath.
     frost: RefCell<Option<SpriteVisual>>,
+    veil: RefCell<Option<(SpriteVisual, Instant)>>,
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
@@ -145,6 +157,7 @@ impl Glass {
             pressed: Cell::new(false),
             fade_until: Cell::new(None),
             frost: RefCell::new(None),
+            veil: RefCell::new(None),
         })
     }
 
@@ -181,6 +194,7 @@ impl Glass {
                 }
             }
             Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
+            Backdrop::Clear => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(Color::BLACK.alpha(0.0)))?)?,
             Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
         }
         if let Some(f) = &*self.frost.borrow() {
@@ -204,19 +218,9 @@ impl Glass {
             self.backdrop.StartAnimation(h!("Offset"), &expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
             self.backdrop.StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
         }
-        let tint = c.CreateLinearGradientBrush()?;
-        tint.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        tint.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.tint.0))?)?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
-        self.tint.SetBrush(&tint)?;
+        self.tint.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.tint.0))?)?;
 
-        let rim = c.CreateLinearGradientBrush()?;
-        rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
-        self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
+        self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(p.rim))?)?;
 
         Ok(())
     }
@@ -336,16 +340,78 @@ impl Glass {
         fade(&self.root, None, 0.0, time, Duration::ZERO)?;
         zoom(&self.root, None, 0.982, time)
     }
+    /// A carrier already owns the exit animation. Keep only the lifetime here.
+    pub fn retire(&self, time: Duration) -> Result<()> {
+        if time.is_zero() {
+            return self.hide();
+        }
+        self.visible.set(false);
+        self.fade_until.set(Some(Instant::now() + time + Duration::from_millis(32)));
+        Ok(())
+    }
+
     /// On its way out, but still to be seen.
     pub fn leaving(&self) -> bool {
         self.fade_until.get().is_some()
     }
+    /// Glass entrance and exit only. The effect samples this module's own
+    /// composited content, inside its rounded clip. Release it once settled.
+    pub fn defocus(&self, sigma: f32, entering: bool, time: Duration, delay: Duration) -> Result<()> {
+        self.transition_blur(sigma, entering, time, delay, false, (0.0, 1.0))
+    }
+
+    pub fn transition_blur(&self, sigma: f32, entering: bool, time: Duration, delay: Duration, interrupted: bool, curve: (f32, f32)) -> Result<()> {
+        // A mixed Glass/Glide reversal must not switch the veil on or off
+        // in one frame. Preserve its compositor value and fade to clear.
+        if interrupted && !time.is_zero() {
+            if sigma <= 0.0 {
+                let mut veil = self.veil.borrow_mut();
+                if let Some((v, end)) = veil.as_mut() {
+                    let fade_time = time.min(Duration::from_millis(120));
+                    *end = Instant::now() + fade_time + Duration::from_millis(32);
+                    return fade(v, None, 0.0, fade_time, Duration::ZERO);
+                }
+                return Ok(());
+            }
+            if entering && self.veil.borrow().is_none() {
+                return Ok(());
+            }
+        }
+        if sigma <= 0.0 || time.is_zero() {
+            if let Some((v, _)) = self.veil.take() {
+                self.content.Parent()?.Children()?.Remove(&v)?;
+            }
+            return Ok(());
+        }
+        let c = &self.gfx.compositor;
+        let (v, start) = if let Some((v, _)) = self.veil.take() {
+            (v, None)
+        } else {
+            let v = c.CreateSpriteVisual()?;
+            v.StartAnimation(h!("Offset"), &self.expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
+            v.StartAnimation(h!("Size"), &self.expr(h!("Vector2(g.w, g.h)"))?)?;
+            let src = CompositionEffectSourceParameter::Create(h!("module"))?;
+            let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, sigma))?.CreateBrush()?;
+            brush.SetSourceParameter(h!("module"), &c.CreateBackdropBrush()?)?;
+            v.SetBrush(&brush)?;
+            self.content.Parent()?.Children()?.InsertAtTop(&v)?;
+            (v, Some(if entering { 1.0 } else { 0.0 }))
+        };
+        self.veil.replace(Some((v.clone(), Instant::now() + delay + time + Duration::from_millis(32))));
+        fade_with(&v, start, if entering { 0.0 } else { 1.0 }, time, delay, |c| motion_ease(c, curve))
+    }
+
     /// Finish a `pop_out`. Returns when to call again.
     pub fn tick(&self, now: Instant) -> Result<Option<Instant>> {
-        match self.fade_until.get() {
-            Some(t) if now >= t => self.hide().map(|_| None),
-            other => Ok(other),
+        let mut next = self.veil.borrow().as_ref().map(|(_, t)| *t);
+        if next.is_some_and(|t| now >= t) {
+            self.defocus(0.0, false, Duration::ZERO, Duration::ZERO)?;
+            next = None;
         }
+        if self.fade_until.get().is_some_and(|t| now >= t) {
+            self.hide()?;
+        }
+        Ok(self.fade_until.get().into_iter().chain(next).min())
     }
 }
 
@@ -370,7 +436,15 @@ pub fn drive(c: &Compositor, props: &CompositionPropertySet, name: &HSTRING, a: 
     }
 }
 
+pub fn motion_ease(c: &Compositor, (y1, y2): (f32, f32)) -> Result<CubicBezierEasingFunction> {
+    c.CreateCubicBezierEasingFunction(Vector2 { X: 1.0 / 3.0, Y: y1 }, Vector2 { X: 2.0 / 3.0, Y: y2 })
+}
+
 pub fn fade(v: &impl Interface, from: Option<f32>, to: f32, time: Duration, delay: Duration) -> Result<()> {
+    fade_with(v, from, to, time, delay, ease)
+}
+
+fn fade_with(v: &impl Interface, from: Option<f32>, to: f32, time: Duration, delay: Duration, ease: impl FnOnce(&Compositor) -> Result<CubicBezierEasingFunction>) -> Result<()> {
     let v: Visual = v.cast()?;
     if time.is_zero() {
         v.SetOpacity(to)?;

@@ -1,10 +1,11 @@
 //! A small vocabulary for drawing interface: rounded boxes, text, icons, rings, charts.
 //! All coordinates are device-independent pixels.
-use crate::gfx::Gfx;
+use crate::gfx::Raster;
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
 use windows::core::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -36,6 +37,44 @@ pub struct TextStyle {
 
 type Key = (u32, u16, Align, bool, bool);
 
+// Only static application captions use this cache. Clear on a font or
+// geometry change, and release DirectWrite resources once the menu is idle.
+#[derive(Default)]
+struct Captions {
+    geometry: (u32, u32, u32),
+    recent: HashMap<String, IDWriteTextLayout>,
+    previous: HashMap<String, IDWriteTextLayout>,
+}
+
+impl Captions {
+    fn layout(&mut self, shared: &Shared, name: &str, size: f32, area: Rect) -> Result<IDWriteTextLayout> {
+        let geometry = (size.to_bits(), area.w.to_bits(), area.h.to_bits());
+        if self.geometry != geometry {
+            self.geometry = geometry;
+            self.recent.clear();
+            self.previous.clear();
+        }
+        if let Some(l) = self.recent.get(name) {
+            return Ok(l.clone());
+        }
+        let (key, layout) = if let Some(pair) = self.previous.remove_entry(name) {
+            pair
+        } else {
+            let f = shared.format(size, 400, Align::Center, true, false)?;
+            let units: Vec<_> = name.encode_utf16().collect();
+            let layout = unsafe { shared.dwrite.CreateTextLayout(&units, &f, area.w, area.h)? };
+            unsafe { layout.SetTypography(&shared.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: units.len() as u32 })? };
+            (name.to_owned(), layout)
+        };
+        if self.recent.len() >= 256 {
+            self.previous.clear();
+            std::mem::swap(&mut self.recent, &mut self.previous);
+        }
+        self.recent.insert(key, layout.clone());
+        Ok(layout)
+    }
+}
+
 /// Fonts; the same for every device.
 pub struct Shared {
     dwrite: IDWriteFactory,
@@ -45,10 +84,68 @@ pub struct Shared {
     /// Figures of equal width, so clocks and percentages do not wobble.
     tabular: IDWriteTypography,
     widths: RefCell<Widths>,
+    captions: RefCell<Captions>,
 }
 
-/// The size of a line of text, by its text, size and weight.
-type Widths = HashMap<(String, u32, u16), (f32, f32)>;
+/// DirectWrite measurements only. Retain neither private strings nor a
+/// text layout. A collision can only affect the estimated size, never the
+/// text that is drawn, sent to UI Automation or used to resolve commands.
+#[derive(Clone, Copy, Default)]
+struct Measurement {
+    key: u64,
+    size: (f32, f32),
+}
+const METRIC_BUCKETS: usize = 512;
+struct Widths {
+    random: RandomState,
+    buckets: Box<[[Measurement; 4]]>,
+}
+impl Default for Widths {
+    fn default() -> Self {
+        Self { random: RandomState::new(), buckets: vec![[Measurement::default(); 4]; METRIC_BUCKETS].into_boxed_slice() }
+    }
+}
+impl Widths {
+    fn clear(&mut self) {
+        self.buckets.fill([Measurement::default(); 4]);
+    }
+    fn key(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> u64 {
+        self.random.hash_one((text, size.to_bits(), weight, wrap.map(f32::to_bits))).max(1)
+    }
+    fn lookup(&mut self, key: u64) -> Option<(f32, f32)> {
+        if key == 0 {
+            return None;
+        }
+        let group = &mut self.buckets[key as usize % METRIC_BUCKETS];
+        let index = group.iter().position(|v| v.key == key)?;
+        if index > 0 {
+            group[..=index].rotate_right(1);
+        }
+        Some(group[0].size)
+    }
+    fn remember(&mut self, key: u64, size: (f32, f32)) {
+        let group = &mut self.buckets[key as usize % METRIC_BUCKETS];
+        group.rotate_right(1);
+        group[0] = Measurement { key, size };
+    }
+}
+
+#[test]
+fn metric_cache_separates_wrapped_text_and_retains_the_hot_entry() {
+    let mut widths = Widths::default();
+    let key = widths.key("Long title", 12., 400, Some(105.));
+    widths.remember(key, (90., 16.));
+    assert_eq!(widths.lookup(key), Some((90., 16.)));
+    for (size, weight, wrap) in [(12., 400, None), (12., 400, Some(104.)), (12., 600, Some(105.)), (12.1, 400, Some(105.))] {
+        assert_eq!(widths.lookup(widths.key("Long title", size, weight, wrap)), None);
+    }
+    for i in 1..10000u64 {
+        widths.remember(key.wrapping_add(i * METRIC_BUCKETS as u64), (0., 0.));
+        assert_eq!(widths.lookup(key), Some((90., 16.)));
+    }
+    widths.clear();
+    assert_eq!(widths.lookup(key), None);
+}
 
 impl Shared {
     pub(crate) fn new(factory: &ID2D1Factory1) -> Result<Self> {
@@ -61,6 +158,7 @@ impl Shared {
                 dwrite,
                 tabular,
                 widths: Default::default(),
+                captions: Default::default(),
                 formats: Default::default(),
                 family: RefCell::new(("Segoe UI".into(), "Segoe UI".into())),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
@@ -85,6 +183,10 @@ impl Shared {
         *self.family.borrow_mut() = family;
         self.formats.borrow_mut().clear();
         self.widths.borrow_mut().clear();
+        self.release_captions();
+    }
+    pub fn release_captions(&self) {
+        *self.captions.borrow_mut() = Captions::default();
     }
     pub fn has_family(&self, name: &str) -> bool {
         unsafe {
@@ -133,20 +235,14 @@ impl Shared {
     }
     /// Width and height of one line, or of a wrapped paragraph.
     pub fn measure(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> (f32, f32) {
-        let key = (text.to_string(), (size * 100.0) as u32, weight);
-        if let Some(m) = self.widths.borrow().get(&key).filter(|_| wrap.is_none()) {
-            return *m;
+        let key = self.widths.borrow().key(text, size, weight, wrap);
+        if let Some(size) = self.widths.borrow_mut().lookup(key) {
+            return size;
         }
         let mut m = DWRITE_TEXT_METRICS::default();
         let Ok(()) = self.layout(text, size, weight, wrap).and_then(|l| unsafe { l.GetMetrics(&mut m) }) else { return (0.0, 0.0) };
         let out = (m.widthIncludingTrailingWhitespace, m.height);
-        if wrap.is_none() {
-            let mut w = self.widths.borrow_mut();
-            if w.len() > 2000 {
-                w.clear();
-            }
-            w.insert(key, out);
-        }
+        self.widths.borrow_mut().remember(key, out);
         out
     }
     /// Which character is at `x`.
@@ -187,7 +283,7 @@ impl Bitmap {
 
 pub struct Painter<'a> {
     dc: &'a ID2D1DeviceContext,
-    gfx: &'a Gfx,
+    gfx: &'a Raster,
     base: Matrix3x2,
     pub scale: f32,
     pub size: (f32, f32),
@@ -207,7 +303,7 @@ fn v2(x: f32, y: f32) -> Vector2 {
 }
 
 impl<'a> Painter<'a> {
-    pub(crate) fn new(dc: &'a ID2D1DeviceContext, gfx: &'a Gfx, base: Matrix3x2, scale: f32, size: (f32, f32)) -> Self {
+    pub(crate) fn new(dc: &'a ID2D1DeviceContext, gfx: &'a Raster, base: Matrix3x2, scale: f32, size: (f32, f32)) -> Self {
         unsafe {
             dc.SetTransform(&base);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -219,6 +315,9 @@ impl<'a> Painter<'a> {
     }
     pub fn area(&self) -> Rect {
         rect(0.0, 0.0, self.size.0, self.size.1)
+    }
+    pub fn visible_area(&self) -> Rect {
+        self.seen
     }
     /// Whether any of `a` shows.
     pub fn sees(&self, a: Rect) -> bool {
@@ -308,6 +407,19 @@ impl<'a> Painter<'a> {
         self.arc(x, y, radius, width, 0.0, 1.0, track);
         self.arc(x, y, radius, width, 0.0, value.clamp(0.0, 1.0), col);
     }
+    /// One cubic with a linear time axis and four normalized heights.
+    pub fn bezier(&self, a: Rect, y: [f32; 4], width: f32, col: Color) {
+        let point = |index: usize| v2(a.x + a.w * index as f32 / 3.0, a.bottom() - a.h * y[index]);
+        let g = self.path(|s| unsafe {
+            s.BeginFigure(point(0), D2D1_FIGURE_BEGIN_HOLLOW);
+            s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: point(1), point2: point(2), point3: point(3) });
+            s.EndFigure(D2D1_FIGURE_END_OPEN);
+        });
+        if let (Some(g), Some(b)) = (g, self.brush(col)) {
+            unsafe { self.dc.DrawGeometry(&g, &b, width, &self.gfx.shared.round) }
+        }
+    }
+
     /// A smooth line through `values` (0..=1, left to right), optionally with a soft fill below.
     pub fn chart(&self, a: Rect, values: &[f32], width: f32, col: Color, fill: bool) {
         if values.len() < 2 {
@@ -345,6 +457,33 @@ impl<'a> Painter<'a> {
     }
     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
+        self.draw_line(s, a, t, false)
+    }
+    pub fn app_label(&self, name: &str, a: Rect, size: f32, color: Color) {
+        if name.is_empty() || a.w <= 0.0 || !self.sees(a) {
+            return;
+        }
+        let shared = self.shared();
+        let layout = shared.captions.borrow_mut().layout(shared, name, size, a);
+        if let (Ok(l), Some(brush)) = (layout, self.brush(color)) {
+            unsafe {
+                self.dc.DrawTextLayout(v2(a.x, a.y), &l, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        } else {
+            self.text(name, a, TextStyle { size, weight: 400, align: Align::Center, color, wrap: true });
+        }
+    }
+
+    /// Centre the visible ink of a short label, independent of side bearings
+    /// and of the ascent/descent reserved by the current font.
+    pub fn centered_label(&self, s: &str, a: Rect, size: f32, weight: u16, color: Color) {
+        self.draw_line(s, a, TextStyle { size, weight, color, align: Align::Center, wrap: false }, true)
+    }
+    /// Keep a wrapped tooltip centred by the bounds of all visible lines.
+    pub fn centered_lines(&self, s: &str, a: Rect, size: f32, weight: u16, color: Color) {
+        self.draw_line(s, a, TextStyle { size, weight, color, align: Align::Center, wrap: true }, true)
+    }
+    fn draw_line(&self, s: &str, a: Rect, t: TextStyle, ink: bool) {
         if s.is_empty() || a.w <= 0.0 || !self.sees(a) {
             return;
         }
@@ -355,7 +494,16 @@ impl<'a> Painter<'a> {
             let utf: Vec<u16> = s.encode_utf16().collect();
             let Ok(l) = sh.dwrite.CreateTextLayout(&utf, &f, a.w, a.h) else { return };
             let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
-            self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            let mut start = v2(a.x, a.y);
+            let mut options = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP;
+            if ink {
+                if let Ok(over) = l.GetOverhangMetrics() {
+                    start.X += (over.left - over.right) * 0.5;
+                    start.Y += (over.top - over.bottom) * 0.5;
+                    options |= D2D1_DRAW_TEXT_OPTIONS_NO_SNAP;
+                }
+            }
+            self.dc.DrawTextLayout(start, &l, &b, options);
         }
     }
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {

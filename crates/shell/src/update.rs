@@ -149,8 +149,10 @@ fn wait(p: &mut Child, time: Duration) -> Option<bool> {
 /// The old program, started under its new name: wait for the running copy to end, start the new one,
 /// and take its place again if it ends badly or never gets anywhere.
 pub fn hand_over(pid: u32, version: &str, args: &[String]) {
+    // A timeout is not proof of identity. Never force-close a process
+    // identified only by a command-line argument.
     if !guard::ended(pid, Duration::from_secs(20)) {
-        smooth_platform::wins::end(pid);
+        return;
     }
     let me = exe();
     // smooth.old.exe → smooth.exe

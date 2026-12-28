@@ -8,6 +8,9 @@ fn wait(ms: u64) {
     std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some(smooth_platform::notify::READER) {
+        std::process::exit(if smooth_platform::notify::serve().is_ok() { 0 } else { 6 });
+    }
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
     }
@@ -65,25 +68,28 @@ fn main() {
             }
             "net" => {
                 let tx = net::start(show("net"));
-                let _ = tx.send(net::Cmd::Scan);
+                for which in [net::Device::Wifi, net::Device::Bluetooth] {
+                    let _ = tx.send(net::Cmd::Scan(which));
+                }
                 wait(4000);
             }
             "power" => {
                 println!("{:?} {:?}", power::battery(), power::mode());
                 println!("{:?}", power::plans());
-                let tx = power::brightness(show("screens"));
-                let _ = tx.send(power::Cmd::Refresh);
-                wait(2500);
+                // Do not probe a physical display from a diagnostic command.
+                let screens = util::monitors();
+                println!("External SDR displays: {}", brightness::external_screens(&screens).len());
             }
             "stats" => {
                 let mut s = stats::Sampler::default();
-                s.sample(true, true);
-                s.top(5, false);
+                let want = stats::Counters { cpu: true, memory: true, disk: Some(stats::DriveScope::Overview), disk_activity: true, network: true };
+                s.sample(want);
+                let _ = s.top(5, stats::RankBy::Processor);
                 wait(500);
                 let t = Instant::now();
-                println!("{:?} in {:?}", s.sample(true, true), t.elapsed());
+                println!("{:?} in {:?}", s.sample(want), t.elapsed());
                 let t = Instant::now();
-                println!("{:#?} in {:?}", s.top(4, false), t.elapsed());
+                println!("{:#?} in {:?}", s.top(4, stats::RankBy::Processor), t.elapsed());
             }
             "clip" => println!(
                 "{}",
@@ -98,7 +104,9 @@ fn main() {
             "notes" => {
                 let _tx = notify::start(std::sync::Arc::new(|e| match e {
                     notify::Event::Denied => println!("denied"),
-                    notify::Event::All(v, new) => println!("{} notes from {:?}, new {new:?}", v.len(), v.iter().map(|n| &n.app).collect::<Vec<_>>()),
+                    notify::Event::Unavailable => println!("reader unavailable"),
+                    notify::Event::DismissFailed => println!("dismiss failed"),
+                    notify::Event::All { total, fresh, .. } => println!("{} notes, {} new", total, fresh.len()),
                 }));
                 wait(2500);
             }

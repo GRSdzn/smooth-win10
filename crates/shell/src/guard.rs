@@ -72,6 +72,36 @@ pub fn watch(pid: u32) {
 }
 
 /// One panel per Windows session, including the original Win10 preview.
+/// Never run two graphics diagnostics in the same interactive session.
+/// This is separate from the panel lock and cannot stop a live panel.
+pub struct GraphicsCheck(HANDLE);
+impl GraphicsCheck {
+    pub fn acquire() -> Option<Self> {
+        let name = HSTRING::from(r"Local\SmoothWin10-Diagnostic-b2dc49c2");
+        unsafe {
+            let handle = CreateMutexW(None, false, &name).ok()?;
+            let busy = GetLastError() == ERROR_ALREADY_EXISTS;
+            let guard = Self(handle);
+            (!busy).then_some(guard)
+        }
+    }
+}
+impl Drop for GraphicsCheck {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+#[test]
+fn diagnostics_are_exclusive_and_release_their_handle() {
+    let first = GraphicsCheck::acquire().unwrap();
+    assert!(GraphicsCheck::acquire().is_none());
+    drop(first);
+    assert!(GraphicsCheck::acquire().is_some());
+}
+
 /// Retain the preview's mutex name even when the new executable is moved.
 fn name() -> HSTRING {
     HSTRING::from(r"Local\SmoothShell-25ea7c50d341eabf")

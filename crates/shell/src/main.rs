@@ -1,22 +1,32 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod acts;
+mod adaptive;
 mod app;
 mod clips;
+mod diagnostics;
 mod drop;
+mod frame_wake;
+mod frost;
 mod guard;
+mod icon_cache;
 mod icons;
 mod input;
 mod install;
 mod jobs;
 mod keyboard;
 mod layout;
+mod material;
+mod names;
 mod overlay;
 mod pick;
 mod portable;
+mod preferences;
 mod render;
 mod replacement;
 mod reveal;
 mod search;
+mod spacing;
+mod start_groups;
 mod state;
 mod surface;
 mod take;
@@ -32,7 +42,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::HiDpi::*;
 
-const HELP: &str = "Smooth Win10 [--try | --replace | --restore | --quit | --check-replacement | --check-graphics | --render | --version]";
+const HELP: &str = "Smooth Win10 [--try | --replace | --restore | --quit | --check-replacement | --check-notifications | --check-graphics | --render | --version]";
 
 /// How long to wait for Explorer where there is nothing else to do.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -52,6 +62,32 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
+    // An unattended invocation cannot replace the user's shell, contact
+    // a running copy or recover an unrelated session as a side effect.
+    if first == "--replace" && std::env::var_os("SMOOTH_TEST").is_some() {
+        std::process::exit(2);
+    }
+    if first == smooth_platform::jump::READER {
+        std::process::exit(if smooth_platform::jump::serve().is_ok() { 0 } else { 6 });
+    }
+    if first == smooth_platform::notify::READER {
+        std::process::exit(if smooth_platform::notify::serve().is_ok() { 0 } else { 6 });
+    }
+    if first == "--check-notification-reader" {
+        std::process::exit(if smooth_platform::notify::check_reader() { 0 } else { 6 });
+    }
+    // Read the permission state only. Never request access or enumerate messages here.
+    if first == "--check-notifications" {
+        use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+        use windows::UI::Notifications::Management::UserNotificationListenerAccessStatus as Status;
+        let status = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.and_then(|_| smooth_platform::notify::access());
+        std::process::exit(match status {
+            Ok(Status::Allowed) => 0,
+            Ok(Status::Unspecified) => 2,
+            Ok(Status::Denied) => 3,
+            _ => 4,
+        });
+    }
     // Resolve the executable's folder even when launched by a shortcut or watchdog.
     if !matches!(first, "--version" | "--help" | "-h" | "/?" | "--check-replacement") {
         if let Err(e) = portable::init(first) {
@@ -59,6 +95,7 @@ fn main() {
         }
     }
     if matches!(first, "--watch-win10" | "--watch-test") {
+        let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let ok = replacement::watch(arg(1).parse().unwrap_or(0), arg(2).parse().unwrap_or(0), first == "--watch-test");
         std::process::exit(if ok { 0 } else { 1 });
     }
@@ -69,6 +106,12 @@ fn main() {
     if first == "--probe-owner" {
         std::process::exit(if replacement::probe_owner().is_ok() { 0 } else { 1 });
     }
+    let _diagnostic = if matches!(first, "--render" | "--check-graphics" | "--smoke-test") {
+        let Some(lock) = guard::GraphicsCheck::acquire() else { std::process::exit(7) };
+        Some(lock)
+    } else {
+        None
+    };
     if first == "--smoke-test" {
         std::env::set_var("SMOOTH_TEST", "1");
         if let Err(e) = portable::prepare(&util::data_dir()) {

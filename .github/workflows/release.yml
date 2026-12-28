@@ -1,4 +1,4 @@
-name: Build Win10 alpha archives
+name: Build Win10 portable archives
 on:
   workflow_dispatch:
 
@@ -21,12 +21,19 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked -- --test-threads=1
+      - name: Check menus and previews with software rendering
+        run: |
+          foreach ($case in 'render::settings_matrix', 'render::popover_matrix', 'render::view_load::menu_cycles', 'render::view_load::preview_cycles') {
+            cargo test --locked -p smooth-shell --bin smooth -- --exact $case --ignored --nocapture --test-threads=1 | Tee-Object -Variable result
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            if (($result -join ' ') -notmatch 'test result: ok\. 1 passed;') { throw "Missing test $case" }
+          }
       - run: cargo build --release --locked -p smooth-shell
       - name: Verify the portable archive
         run: .\package-win10.ps1 -Executable target\release\smooth.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: smooth-win10-alpha
+          name: smooth-win10-portable
           path: |
             out/release/SmoothWin10-*-x64.zip
             out/release/SmoothWin10-*-source.zip

@@ -1,5 +1,63 @@
 # Smooth Win10 changes
 
+## 0.3.0-beta.10
+
+29 December 2026 · Windows 10 x64
+
+- Drag catalogue apps into Start pins and groups. Drag pins to rearrange them, including across rows. The compositor moves neighbouring tiles, and Esc cancels the drop.
+- Move tray icons directly between the clock and the compact grid. The arrow also accepts drops. Removed the separate editing mode and its toolbar.
+- Route Win+Shift+S to the Windows snipping overlay while Smooth handles Start. Key repeat sends just one request. The quick action uses the same launcher.
+- Begin desktop blur with the panel, keep existing modules stable and stop scheduling updates when the transition finishes.
+
+## 0.3.0-beta.9
+
+29 December 2026 · Windows 10 x64 · local beta
+
+- Compact hidden icons with names and pin controls in edit mode. Right-click commands now depend on the app, module or status indicator.
+- Removed the local window switcher from menus, F6 and quick actions. Older layouts retain their other buttons.
+- The quick action editor offers 26 actions and 16 slots. Add, remove, replace or drag tiles. Actions that lead to Windows settings have a gear.
+- Menus can match the shared bar material, use independent density and blur or stay solid. Stronger blur reduces visible detail at the upper end of the slider. The desktop between surfaces stays clear.
+- Settings show volume steps alongside mouse controls and hide options for disabled indicators and previews.
+
+## 0.3.0-beta.8
+
+29 December 2026 · Windows 10 x64 · local beta
+
+- **Hidden icons** – The grid shows icons missing from the bar. The pencil opens all icons for editing. Explorer’s network, speaker and charging status labels no longer appear as apps.
+- **Networks** – Left-click the network icon for Windows VPN profiles and Wi-Fi, or right-click for quick settings. Smooth checks the profile and connection again before acting. Windows handles sign-in.
+- **Split screen** – When replacing the taskbar with auto-hide enabled, Smooth checks two side-by-side windows snapped by Windows and fits the lower edge to the released work area. The divider stays in place. The bar animation does not resize the workspace.
+
+## 0.3.0-beta.7
+
+29 December 2026 · Windows 10 x64 · local beta
+
+- **One window transition** – When Windows 10 asks for the taskbar button position during a dock click, Smooth supplies the icon's current screen coordinates. Windows handles both minimizing and restoring. This removes the second moving image, the extra icon lift and the animation timer from beta.6.
+- **First launch** – Applications open normally, with the existing icon feedback and no synthetic window. If Windows does not ask for coordinates, its default transition stays in effect.
+
+## 0.3.0-beta.6
+
+29 December 2026 · Windows 10 x64 · local beta
+
+- **Open from the dock** – Restore a minimized window with a short live preview that grows from its current icon to its saved bounds. The animation tracks the dock during reveal. On first launch, Smooth uses a small card with the app icon.
+- **Motion and privacy** – Turn off the effect in Settings → Animations → Apps. Live previews follow your existing preview preferences. Smooth releases the thumbnail at the end of each transition and leaves the Windows animation settings unchanged.
+
+## 0.3.0-beta.5
+
+29 December 2026 · Windows 10 x64 · local beta
+
+- **Notification area** – Keep a single worker for Explorer clicks and recognize a fast second press before the first lookup finishes. Hold incoming changes during a press, drag or icon menu. Resolve an updated icon list against the installed apps in one pass.
+- **Pinned shortcuts** – Preserve the original shell link for a shortcut with arguments and no application ID. Two browser profiles can share an executable without losing their launch options.
+- **Background work** – Defer hidden clock, calendar and notification refreshes until needed. A hidden countdown can wake directly at its deadline.
+
+## 0.3.0-beta.4
+
+29 December 2026 · Windows 10 x64 · local beta
+
+- **Sign-in.** Choose the launch mode and Windows startup independently. Both are opt-in. The per-user Run entry points directly at the quoted portable executable with `--startup`. A duplicate sign-in launch exits quietly.
+- **Recovery.** The watchdog starts alongside graphics initialization. A live handshake, global recovery shortcuts and a rendered primary bar are required before hiding Explorer. After Explorer restarts, Smooth checks the new taskbar independently. Failed work-area changes and recovery attempts have bounded retries.
+- **Tray and Start.** The context menu keeps common actions available when their blocks are hidden. Tray reads use a dedicated worker and refresh while the grid is open. A game on a second monitor leaves mouse access to the primary replacement.
+- **Settings.** Search for startup, sign-in or taskbar replacement in English, Russian or Polish.
+
 ## 0.3.0-beta.3
 
 28 December 2026 · Windows 10 x64 · local beta

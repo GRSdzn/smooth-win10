@@ -159,7 +159,7 @@ pub fn mend(pins: &[String], shortcuts: &[Shortcut], apps: &[(&str, &str)]) -> V
         let known = apps.iter().find(|a| a.0.eq_ignore_ascii_case(p)).map(|a| a.0);
         let shortcut = shortcuts.iter().find(|s| s.id.eq_ignore_ascii_case(p));
         let exe = if p.contains(":\\") { p } else { shortcut.map_or("", |s| &s.program) };
-        let id = if p == EXPLORER || apps.is_empty() {
+        let id = if p == EXPLORER || apps.is_empty() || shortcut.is_some_and(|s| s.program.is_empty() && s.file.eq_ignore_ascii_case(p)) {
             p
         } else if let Some(id) = known {
             id
@@ -350,6 +350,14 @@ mod tests {
         assert_eq!(window_id("app.work", r"d:\app\APP.EXE", &links, &catalog, &normalized), normalized[1]);
     }
 
+    #[test]
+    fn taskbar_arguments_remain_distinct_after_repair() {
+        let apps = [("Browser", r"D:\Browser\browser.exe")];
+        let files = [r"D:\Browser\Work.lnk", r"D:\Browser\Private.lnk"];
+        let links = files.map(|p| Shortcut { id: p.into(), program: String::new(), file: p.into() });
+        let pins = s(&files);
+        assert_eq!(mend(&pins, &links, &apps), pins);
+    }
     #[test]
     fn pins_that_cannot_be_started_are_exchanged() {
         let apps = [("Edge", r"C:\Edge\msedge.exe"), ("Steam", r"C:\Steam\steam.exe"), ("Vpn", r"C:\P\Vpn\Vpn.Launcher.exe")];

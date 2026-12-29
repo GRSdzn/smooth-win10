@@ -38,6 +38,10 @@ try {
     $version=(Get-Item -LiteralPath $app).VersionInfo.ProductVersion
     $identity=(& $app --version | Out-String).Trim()
     if ($LASTEXITCODE -or $identity -ne "Smooth Win10 $version" -or (Test-Path -LiteralPath $profilePath)) {throw 'Incorrect --version or early profile creation'}
+    # Even explicitly selected replacement modes must respect the diagnostic flag.
+    Test-PortableMode @('--startup') 2
+    Test-PortableMode @('--replace') 2
+    if (Test-Path -LiteralPath $profilePath) {throw 'Protected launch created a profile'}
     if ($SoftwareOnly) {
         # Use CPU rendering with a synthetic profile. Neither signal another
         # instance nor launch the desktop replacement or recovery tests.

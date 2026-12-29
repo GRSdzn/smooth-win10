@@ -436,17 +436,25 @@ fn pin(list: &[u8]) -> Option<Shortcut> {
             })
             .unwrap_or(i);
         let target = prop(&i, &PKEY_Link_TargetParsingPath);
-        let mut id = prop(&i, &PKEY_AppUserModel_ID);
-        if id.is_empty() {
-            id = target.clone();
-        }
+        let id = prop(&i, &PKEY_AppUserModel_ID);
         let file = i.GetDisplayName(SIGDN_FILESYSPATH).map(take).unwrap_or_default();
-        if id.is_empty() {
-            id = file.clone();
-        }
-        let plain = prop(&i, &PKEY_Link_Arguments).is_empty();
-        (!id.is_empty()).then_some(Shortcut { id, program: if plain { target } else { String::new() }, file })
+        pin_identity(id, target, file, !prop(&i, &PKEY_Link_Arguments).is_empty())
     }
+}
+
+fn pin_identity(mut id: String, target: String, file: String, arguments: bool) -> Option<Shortcut> {
+    if id.is_empty() {
+        // Preserve the original shell link for different profiles of the
+        // same program. Never copy or reinterpret its command line.
+        if arguments {
+            let path = Path::new(&file);
+            if !matches!(file.as_bytes(),[drive,b':',b'\\',rest @ ..] if drive.is_ascii_alphabetic() && !rest.contains(&b':')) || !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("lnk")) {
+                return None;
+            }
+        }
+        id = if arguments || target.is_empty() { file.clone() } else { target.clone() };
+    }
+    (!id.is_empty()).then_some(Shortcut { id, program: if arguments { String::new() } else { target }, file })
 }
 
 /// Recently used documents, newest first: name and full path.
@@ -602,6 +610,21 @@ mod tests {
         }
         assert!(!is_resource(&App { id: "httpclient".into(), target: r"D:\Apps\httpclient.exe".into(), ..Default::default() }));
     }
+    #[test]
+    fn taskbar_profiles_keep_their_own_launch_link() {
+        let shortcut = |id: &str, file: &str, args| pin_identity(id.into(), r"D:\Browser\browser.exe".into(), file.into(), args);
+        for file in [r"D:\Pins\Work.lnk", r"D:\Pins\Personal.LNK"] {
+            let pin = shortcut("", file, true).unwrap();
+            assert_eq!(pin.id, file);
+            assert!(pin.program.is_empty());
+            assert_eq!(shortcut("Browser.Profile", file, true).unwrap().id, "Browser.Profile");
+            assert_eq!(shortcut("", file, false).unwrap().id, r"D:\Browser\browser.exe");
+        }
+        for file in ["", "Work.lnk", r"\\server\share\Work.lnk", r"D:Work.lnk", r"D:\Pins\A:Work.lnk", r"D:\Pins\Work.url"] {
+            assert!(shortcut("", file, true).is_none());
+        }
+    }
+
     #[test]
     fn a_shortcut_with_arguments_does_not_own_the_program() {
         let a = |n: &str, t: &str| App { id: n.into(), name: n.into(), target: t.into(), ..Default::default() };

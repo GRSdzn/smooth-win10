@@ -40,7 +40,8 @@ fn thumb(ui: &Ui, r: Rect, style: &Style) {
     let paint = |i: Island, x: f32, w: f32| {
         let b = rect(lane.x + k * x, y, w * k, h);
         let density = style.module_glass.get(&i).and_then(|v| v.density).map_or(look.tint, |v| 0.3 + 0.0065 * f32::from(v));
-        let p = crate::material::with_density(base, &look, true, density);
+        let blur = style.module_glass.get(&i).and_then(|v| v.blur).unwrap_or(style.blur);
+        let p = crate::material::paint(base, &look, look.glass, density, blur);
         let radius = (f32::from(style.corner_radius) * h / crate::views::bar::H).min(b.w * 0.5);
         ui.p.fill(b, radius, p.tint.0);
         ui.p.stroke(b, radius, 0.8, p.rim);
@@ -200,6 +201,12 @@ fn preview_values(l: &mut List, incoming: &Style) {
     field!(tr("App icon size"), icon_size, " px");
     field!(tr("Edge gap"), edge_gap, " px");
     field!(tr("Blur strength"), blur, "%");
+    let menus = |m: MenuGlass| match m.mode {
+        MenuMode::Follow => tr("Match bar").to_owned(),
+        MenuMode::Solid => tr("Solid").to_owned(),
+        MenuMode::Custom => format!("{} {}% · {} {}%", tr("Density"), m.density, tr("Blur"), m.blur),
+    };
+    row(tr("Menus and settings"), menus(current.menu_glass), menus(incoming.menu_glass));
     field!(tr("Module corners"), corner_radius, " px");
     field!(tr("Edge depth, px"), edge_depth, "");
     field!(tr("Hide after leaving, ms"), leave_delay_ms, "");
@@ -236,10 +243,10 @@ fn differences(st: &State, incoming: &Style) -> String {
             if $(current.$key != incoming.$key)||+ { groups.push($title); }
         }
     }
-    compare!(tr("Appearance");skin,album_colour,corner_radius,blur,module_glass);
+    compare!(tr("Appearance");skin,album_colour,corner_radius,blur,module_glass,menu_glass);
     compare!(tr("Layout");order,hidden_modules,compact_widgets,slot,edge_gap,side_gap,show_date,show_volume,show_language,battery_text,show_media,disk);
     compare!(tr("Apps");labels,indicator,highlight_active,icon_size);
-    compare!(tr("Animations");animations,style,speed,marquee,magnify,hover_lift,hover_zoom,icon_effect,animate_launch,motion,module_motion);
+    compare!(tr("Animations");animations,style,speed,marquee,magnify,hover_lift,hover_zoom,icon_effect,animate_launch,window_flight,motion,module_motion);
     compare!(tr("Screen edge");edge_indicator,edge_depth,edge_dwell_ms,leave_delay_ms);
     groups.join(" · ")
 }

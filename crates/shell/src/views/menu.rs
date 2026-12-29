@@ -17,7 +17,7 @@ struct Item {
     act: Act,
     bad: bool,
 }
-const ROW: f32 = 34.0;
+const ROW: f32 = 32.0;
 const GAP: f32 = 9.0;
 /// Marks a line that only says something.
 const QUESTION: char = ' ';
@@ -96,39 +96,56 @@ fn items(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             rows
         }
         Menu::App(id) => {
-            let t = st.tasks.iter().find(|t| t.id == *id);
             let targets = st.window_targets(id, ctx.monitor);
             let windows = targets.len();
-            let open = !targets.is_empty();
-            let game = id.starts_with("steam:");
             let mut v = vec![];
             let native_new = app_tasks(st, id, &mut v);
-            if open && !game && !native_new {
-                v.push(i(g::ADD, tr("New window"), Act::NewWindow(id.clone())));
-            } else if !open {
-                v.push(i(g::WINDOW, tr("Open"), Act::Launch(id.clone())));
-            }
-            if !game {
-                v.push(i(g::SHIELD, tr("Run as administrator"), Act::Admin(id.clone())));
-            }
-            v.extend(search::place(st, id).map(|(glyph, label, act)| i(glyph, label, act)));
-            if windows > 1 {
-                // The way to them without a mouse to hover with.
-                v.push(i(g::APPS, tr("All windows"), Act::Windows(id.clone())));
-            }
-            v.push(None);
-            v.push(if t.is_some_and(|t| t.pinned) { i(g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.clone())) } else { i(g::PIN, tr("Pin to the bar"), Act::Pin(id.clone())) });
-            v.push(if st.cfg.bar.icons.contains_key(id) { i(g::RESTART, tr("Original icon"), Act::ResetIcon(id.clone())) } else { i(g::PICTURE, tr("Change icon…"), Act::ChooseIcon(id.clone())) });
-            v.push(i(g::HIDE, tr("Hide from the bar"), Act::HideApp(id.clone())));
-            if open {
+            if !v.is_empty() {
                 v.push(None);
-                v.push(i(g::CLOSE, if windows > 1 { tr("Close all windows") } else { tr("Close") }, Act::CloseApp(id.clone(), targets)));
-                // Explorer is also the desktop.
-                if !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) {
-                    v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone())));
+            }
+            let name = st.app_name(id);
+            if windows == 0 {
+                v.push(i(g::WINDOW, &name, Act::Launch(id.clone())));
+            } else {
+                if windows == 1 {
+                    v.push(i(g::WINDOW, &name, Act::Window(targets[0])));
+                } else {
+                    v.push(i(g::APPS, &format!("{} · {windows}", tr("All windows")), Act::Windows(id.clone())));
+                }
+                if !id.starts_with("steam:") && !native_new {
+                    v.push(i(g::ADD, tr("New window"), Act::NewWindow(id.clone())));
                 }
             }
+            let pinned = st.tasks.iter().any(|t| t.id == *id && t.pinned);
+            v.push(if pinned { i(g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.clone())) } else { i(g::PIN, tr("Pin to the bar"), Act::Pin(id.clone())) });
+            v.extend(search::place(st, id).map(|(glyph, label, act)| i(glyph, label, act)));
+            v.push(i(g::MORE, tr("More options"), Act::Open(What::Menu(Menu::AppOptions(id.clone())))));
+            if windows > 0 {
+                v.push(None);
+                v.push(i(g::CLOSE, if windows > 1 { tr("Close all windows") } else { tr("Close window") }, Act::CloseApp(id.clone(), targets)));
+            }
             v
+        }
+        Menu::AppOptions(id) => {
+            let mut rows = vec![i(QUESTION, &st.app_name(id), Act::None)];
+            let [run, pins] = search::with_app(st, id);
+            for (glyph, name, act) in run.into_iter().chain(pins) {
+                if matches!(act, Act::Admin(_) | Act::StartPin(..) | Act::Url(_)) {
+                    rows.push(i(glyph, name, act));
+                }
+            }
+            rows.push(None);
+            rows.push(if st.cfg.bar.icons.contains_key(id) {
+                i(g::RESTART, tr("Original icon"), Act::ResetIcon(id.clone()))
+            } else {
+                i(g::PICTURE, tr("Change icon…"), Act::ChooseIcon(id.clone()))
+            });
+            rows.push(i(g::HIDE, tr("Hide from the bar"), Act::HideApp(id.clone())));
+            if !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) && !st.window_targets(id, ctx.monitor).is_empty() {
+                rows.push(None);
+                rows.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone())));
+            }
+            rows
         }
         Menu::StartApp(id) => {
             let [run, pins] = search::with_app(st, id);
@@ -149,23 +166,171 @@ fn items(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
         Menu::File(path) => {
             vec![i(g::WINDOW, tr("Open"), Act::Url(path.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(path.clone())), i(g::COPY, tr("Copy the path"), Act::Copy(path.clone()))]
         }
+        Menu::Status(part) => {
+            use StatusPart::*;
+            let page = |p| Act::Open(What::Settings(p));
+            let quick = |p| Act::Open(What::Quick(p));
+            let settings = |uri: &str| Act::Url(format!("ms-settings:{uri}"));
+            let mut rows = match part {
+                Start => vec![
+                    i(g::APPS, tr("Apps and features"), settings("appsfeatures")),
+                    i(g::BATTERY[7], tr("Power and sleep"), settings("powersleep")),
+                    i(g::GLOBE, tr("Network and internet"), settings("network")),
+                    i(g::INFO, tr("System information"), settings("about")),
+                    None,
+                    i(g::SPEED, tr("Task Manager"), Act::Url("taskmgr.exe".into())),
+                    i(g::SETTINGS, tr("Windows settings"), settings("")),
+                    i(g::FOLDER, tr("File Explorer"), Act::Launch(smooth_core::tasks::EXPLORER.into())),
+                    i(g::SEARCH, tr("Search"), Act::Open(What::Start)),
+                    None,
+                    i(g::POWER, tr("Shut down or sign out"), Act::Open(What::Menu(Menu::Power))),
+                    i(g::EDIT, tr("Start settings"), page(Page::Search)),
+                ],
+                Tray => {
+                    let mut v = vec![];
+                    if st.cfg.bar.custom_tray {
+                        v.push(i(g::UP, tr("Hidden icons"), Act::Win10Tray));
+                    }
+                    v.push(i(g::WINDOW, tr("Windows tray"), Act::NativeTray));
+                    v.push(i(g::SETTINGS, tr("System icons"), settings("taskbar")));
+                    v
+                }
+                Network => vec![
+                    i(g::WIFI[4], tr("Wi-Fi and VPN"), quick(Quick::Wifi)),
+                    i(g::MIXER, tr("Quick settings"), quick(Quick::Main)),
+                    None,
+                    i(g::GLOBE, tr("Network and internet"), settings("network")),
+                    i(g::SHIELD, tr("VPN settings"), settings("network-vpn")),
+                    i(g::LINK, tr("Mobile hotspot"), settings("network-mobilehotspot")),
+                    i(g::INFO, tr("Troubleshoot"), settings("troubleshoot")),
+                ],
+                Volume => {
+                    let mut v = vec![i(g::MIXER, tr("Volume mixer"), quick(Quick::Sound))];
+                    if !st.sound.device.is_empty() {
+                        v.push(i(g::MUTE, if st.sound.muted { tr("Unmute") } else { tr("Mute") }, Act::Mute));
+                    }
+                    v.extend([
+                        None,
+                        i(g::SPEAKER, tr("Sound settings"), settings("sound")),
+                        i(g::HEADPHONES, tr("App volume and devices"), settings("apps-volume")),
+                        i(g::MIC, tr("Microphone privacy"), settings("privacy-microphone")),
+                    ]);
+                    v
+                }
+                Power => vec![
+                    i(g::BATTERY[7], tr("Power"), quick(Quick::Power)),
+                    i(g::LEAF, tr("Battery settings"), settings("batterysaver")),
+                    i(g::SPEED, tr("Battery usage"), settings("batterysaver-usagedetails")),
+                    i(g::MOON, tr("Power and sleep"), settings("powersleep")),
+                ],
+                Language => vec![
+                    i(g::KEYBOARD, tr("Next input language · Win+Space"), Act::NextInputLanguage),
+                    i(g::GLOBE, tr("Language settings"), settings("regionlanguage")),
+                    i(g::SETTINGS, tr("Keyboard settings"), settings("typing")),
+                ],
+                Clock => vec![
+                    i(g::CALENDAR, tr("Calendar"), Act::HomeOverview),
+                    i(g::CLOCK, tr("Date and time"), settings("dateandtime")),
+                    None,
+                    i(g::BELL, tr("Notifications"), Act::Open(What::Home)),
+                    i(g::FOCUS, tr("Focus assist"), settings("quiethours")),
+                    i(g::EDIT, tr("Edit quick actions"), Act::QuickEditor),
+                    i(g::SETTINGS, tr("Notification settings"), page(Page::Alerts)),
+                ],
+                Weather => vec![i(g::SUN, tr("Weather"), Act::Open(What::Weather)), i(g::PLACE, tr("Location"), page(Page::Feeds))],
+            };
+            rows.push(None);
+            rows.push(i(g::APPS, tr("Bar settings"), page(Page::Bar)));
+            rows.push(i(g::MORE, tr("Panel menu"), Act::Open(What::Menu(Menu::Bar))));
+            rows
+        }
         Menu::Bar | Menu::Block(_) => {
             let mut v = vec![];
             if let Menu::Block(item) = *m {
+                use smooth_core::config::Island::*;
+                let url = |uri: &str| Act::Url(uri.into());
+                let page = |p| Act::Open(What::Settings(p));
+                if item == Pill {
+                    if st.pill(ctx.monitor) == crate::state::Pill::Media {
+                        use smooth_platform::media::{Button, Cmd};
+                        v.push(i(g::PLAY, tr("Media player"), Act::Open(What::Player)));
+                        if let Some(t) = &st.track {
+                            let send = |b| Act::Media(Cmd::Control(t.generation, b));
+                            if t.can_play_pause {
+                                v.push(if t.playing { i(g::PAUSE, tr("Pause"), send(Button::Pause)) } else { i(g::PLAY, tr("Play"), send(Button::Play)) });
+                            }
+                            if t.can_prev {
+                                v.push(i(g::PREV, tr("Previous"), send(Button::Previous)));
+                            }
+                            if t.can_next {
+                                v.push(i(g::NEXT, tr("Next"), send(Button::Next)));
+                            }
+                        }
+                        v.push(i(g::MIXER, tr("Volume mixer"), Act::Open(What::Quick(Quick::Sound))));
+                    } else {
+                        v.push(i(g::BELL, tr("Notifications"), Act::Open(What::Home)));
+                        v.push(i(g::SETTINGS, tr("Notification settings"), page(Page::Alerts)));
+                    }
+                } else {
+                    v.push(i(super::settings::widget_glyph(item), super::settings::island_name(item), Act::Open(What::Widget(item))));
+                    match item {
+                        Cpu | Memory => {
+                            v.push(i(g::SPEED, tr("Task Manager"), url("taskmgr.exe")));
+                            v.push(i(g::INFO, tr("System information"), url("ms-settings:about")));
+                        }
+                        Disk => {
+                            v.push(i(g::FOLDER, tr("File Explorer"), Act::Launch(smooth_core::tasks::EXPLORER.into())));
+                            v.push(i(g::DISK, tr("Storage"), url("ms-settings:storagesense")));
+                        }
+                        Network => {
+                            v.push(i(g::WIFI[4], tr("Wi-Fi and VPN"), Act::Open(What::Quick(Quick::Wifi))));
+                            v.push(i(g::GLOBE, tr("Network and internet"), url("ms-settings:network")));
+                        }
+                        Wallpaper => v.push(i(g::PICTURE, tr("Wallpaper"), url("ms-settings:personalization-background"))),
+                        Github => v.push(i(g::SETTINGS, tr("Data sources"), page(Page::Feeds))),
+                        Ai => v.push(i(g::SETTINGS, tr("AI limits"), page(Page::Ai))),
+                        ScreenTime => v.push(i(g::FOCUS, tr("Focus assist"), url("ms-settings:quiethours"))),
+                        _ => {}
+                    }
+                }
                 if st.cfg.bar.enabled_on(st.layout_key(ctx.monitor), item) {
-                    if item == smooth_core::config::Island::Pill && st.pill(ctx.monitor) == Pill::Media {
+                    v.push(None);
+                    if item == Pill && st.pill(ctx.monitor) == crate::state::Pill::Media {
                         v.push(i(g::HIDE, tr("Hide player on the bar"), Act::HidePlayer));
                     } else {
                         let name = super::settings::island_name(item);
                         v.push(i(g::HIDE, &tr("Hide “{}”").replace("{}", name), Act::HideBlock(item)));
                     }
-                    v.push(None);
                 }
+                v.push(None);
+                v.push(i(g::APPS, tr("Edit layout"), page(Page::Bar)));
+                v.push(i(g::BRUSH, tr("Appearance"), page(Page::Look)));
+                v.push(i(g::MORE, tr("Panel menu"), Act::Open(What::Menu(Menu::Bar))));
+                return v;
             }
             if st.update.newer().is_some() {
                 v.extend([i(g::DOWNLOAD, tr("Update Smooth"), Act::Open(What::Update)), None]);
             }
-            v.extend([i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))), i(g::APPS, tr("Edit layout"), Act::Open(What::Settings(Page::Bar))), None]);
+            v.extend([
+                i(g::APPS, tr("Edit layout"), Act::Open(What::Settings(Page::Bar))),
+                i(g::BRUSH, tr("Appearance"), Act::Open(What::Settings(Page::Look))),
+                i(g::EDIT, tr("Edit quick actions"), Act::QuickEditor),
+                i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
+                None,
+            ]);
+            use smooth_core::config::Island;
+            let visible = |item| st.cfg.bar.enabled_on(st.layout_key(ctx.monitor), item);
+            if !visible(Island::Apps) {
+                v.push(i(g::APPS, tr("Start"), Act::Open(What::Start)));
+            }
+            if !visible(Island::Status) {
+                v.push(i(g::UP, if st.cfg.bar.custom_tray { tr("Hidden icons") } else { tr("Windows tray") }, Act::Win10Tray));
+                v.push(i(g::SPEAKER, tr("Volume"), Act::Open(What::Quick(Quick::Volume))));
+                v.push(i(g::BELL, tr("Notifications"), Act::Open(What::Home)));
+            }
+            if !visible(Island::Apps) || !visible(Island::Status) {
+                v.push(None);
+            }
             let widgets = crate::layout::overflow_widgets(st, sh, ctx);
             if !widgets.is_empty() {
                 v.push(i(QUESTION, tr("More widgets"), Act::None));
@@ -174,7 +339,6 @@ fn items(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
                 }
                 v.push(None);
             }
-            v.push(i(g::APPS, tr("Switch windows"), Act::Open(What::Switcher)));
             v.extend([i(g::SPEED, tr("Task Manager"), Act::Url("taskmgr.exe".into())), i(g::APPS, crate::replacement::title(), Act::Win10Swap), None, i(g::CLOSE, tr("Quit"), Act::Quit)]);
             v
         }
@@ -206,29 +370,36 @@ fn items(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             i(g::RESTART, tr("Restart"), Act::Session(Session::Restart)),
             i(g::POWER, tr("Shut down"), Act::Session(Session::ShutDown)),
         ],
-        Menu::EditQuick(old) => {
+        Menu::EditQuick(Some(tile)) => {
+            use smooth_core::quick_actions::Edit;
+            let actions = &st.cfg.home.quick_actions;
+            let Some(at) = actions.index(*tile) else {
+                return vec![i(g::EDIT, tr("Edit quick actions"), Act::QuickEditor)];
+            };
+            let mut rows = vec![i(QUESTION, super::quick_actions::label(*tile).1, Act::None)];
+            if at > 0 {
+                rows.push(i(g::BACK, tr("Move one place back"), Act::EditQuick(Edit::Move(*tile, at - 1))));
+            }
+            if at + 1 < actions.items().len() {
+                rows.push(i(g::FORWARD, tr("Move one place forward"), Act::EditQuick(Edit::Move(*tile, at + 1))));
+            }
+            rows.push(i(g::APPS, tr("Replace with"), Act::Open(What::Menu(Menu::ReplaceQuick(*tile)))));
+            rows.push(i(g::CLOSE, tr("Remove"), Act::EditQuick(Edit::Remove(*tile))));
+            rows.push(None);
+            rows.push(i(g::EDIT, tr("Edit quick actions"), Act::QuickEditor));
+            rows
+        }
+        Menu::EditQuick(None) | Menu::ReplaceQuick(_) => {
+            let old = if let Menu::ReplaceQuick(t) = m { Some(*t) } else { None };
             use smooth_core::quick_actions::{Edit, Tile};
             let actions = &st.cfg.home.quick_actions;
             let mut rows = vec![];
-            if let Some(tile) = *old {
-                let Some(at) = actions.index(tile) else {
-                    return vec![i(g::CLOSE, tr("Close"), Act::None)];
-                };
-                rows.push(i(QUESTION, super::quick_actions::label(tile).1, Act::None));
-                if at > 0 {
-                    rows.push(i(g::BACK, tr("Move one place back"), Act::EditQuick(Edit::Move(tile, at - 1))));
-                }
-                if at + 1 < actions.items().len() {
-                    rows.push(i(g::FORWARD, tr("Move one place forward"), Act::EditQuick(Edit::Move(tile, at + 1))));
-                }
-                rows.push(i(g::CLOSE, tr("Remove"), Act::EditQuick(Edit::Remove(tile))));
-                rows.push(None);
-            }
+
             rows.push(i(QUESTION, if old.is_some() { tr("Replace with") } else { tr("Add action") }, Act::None));
             for tile in Tile::ALL {
                 if !actions.items().contains(&tile) {
                     let (icon, name) = super::quick_actions::label(tile);
-                    rows.push(i(icon, name, Act::EditQuick(Edit::Place(*old, tile))));
+                    rows.push(i(icon, name, Act::EditQuick(Edit::Place(old, tile))));
                 }
             }
             rows

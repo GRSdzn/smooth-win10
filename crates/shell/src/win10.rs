@@ -271,12 +271,145 @@ pub fn background(permit: &TrayPermit) -> Vec<BackgroundIcon> {
     list
 }
 
-fn unavailable(a: &windows::Win32::UI::Accessibility::IAccessible, child: &windows::Win32::System::Variant::VARIANT) -> bool {
-    // Explorer leaves a hidden mirror of some overflow buttons in SysPager.
-    // The toolbar window itself may be hidden, so test the individual child.
-    const UNAVAILABLE_OR_HIDDEN: u32 = 0x1 | 0x8000 | 0x10000;
-    unsafe { a.get_accState(child) }.ok().and_then(|state| u32::try_from(&state).ok()).is_some_and(|s| s & UNAVAILABLE_OR_HIDDEN != 0)
+/// Explorer marks children of the collapsed flyout as invisible *and*
+/// offscreen. A disabled placeholder or a hidden primary copy is different.
+fn offered(primary: bool, state: u32) -> bool {
+    const DISABLED: u32 = 1;
+    const HIDDEN: u32 = 0x8000;
+    const OUT: u32 = 0x10000;
+    let visibility = state & (HIDDEN | OUT);
+    state & DISABLED == 0 && (visibility == 0 || !primary && visibility == (HIDDEN | OUT))
 }
+
+fn unavailable(a: &windows::Win32::UI::Accessibility::IAccessible, child: &windows::Win32::System::Variant::VARIANT, primary: bool) -> bool {
+    unsafe { a.get_accState(child) }.ok().and_then(|state| u32::try_from(&state).ok()).is_none_or(|s| !offered(primary, s))
+}
+
+/// Classify the complete Explorer status, before reducing it to a name.
+/// Never reject a program just because its name contains "WiFi" or "Audio".
+fn system_status(primary: bool, text: &str) -> bool {
+    if !primary {
+        return false;
+    }
+    let clean = text.trim().to_lowercase().replace(['\u{a0}', '\u{202f}'], " ");
+    let mut lines = clean.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or_default();
+    let access = |line: &str| {
+        matches!(
+            line,
+            "доступ к интернету"
+                | "без доступа к интернету"
+                | "нет доступа к интернету"
+                | "без доступа к сети"
+                | "локальная сеть"
+                | "internet access"
+                | "no internet access"
+                | "no network access"
+                | "internet"
+                | "no internet"
+                | "dostęp do internetu"
+                | "brak dostępu do internetu"
+                | "brak dostępu do sieci"
+        )
+    };
+    if access(first) || lines.any(access) {
+        return true;
+    }
+    if matches!(
+        first,
+        "wi-fi"
+            | "wifi"
+            | "ethernet"
+            | "сеть"
+            | "network"
+            | "sieć"
+            | "режим в самолете"
+            | "режим в самолёте"
+            | "airplane mode"
+            | "tryb samolotowy"
+            | "not connected - connections are available"
+            | "not connected - no connections are available"
+            | "не подключено: есть доступные подключения"
+            | "не подключено: нет доступных подключений"
+            | "не подключено - есть доступные подключения"
+            | "не подключено - нет доступных подключений"
+            | "no audio output device is installed."
+            | "выходное аудиоустройство не установлено."
+            | "звук отключен"
+            | "speakers"
+            | "динамики"
+            | "głośniki"
+    ) {
+        return true;
+    }
+    if let Some((device, level)) = first.rsplit_once(':') {
+        let volume = level.trim().strip_suffix('%').and_then(|s| s.trim().parse::<u8>().ok()).is_some_and(|x| x <= 100)
+            || matches!(level.trim(), "muted" | "звук отключен" | "звук отключён" | "отключено" | "выкл." | "wyciszone");
+        if volume
+            && (["динамики", "наушники", "головн", "гарнитура", "цифровое аудио", "громкоговорители", "speakers", "headset", "headphones", "digital audio", "głośniki", "słuchawki"]
+                .iter()
+                .any(|prefix| device.starts_with(prefix))
+                || device.contains(" audio")
+                || device.contains("hdmi"))
+        {
+            return true;
+        }
+    }
+    let time_or_percent = first.starts_with(|c: char| c.is_ascii_digit()) || first.contains('%');
+    matches!(first, "полностью заряжена" | "батарея полностью заряжена" | "полностью заряжено" | "fully charged" | "w pełni naładowana" | "батарея отсутствует" | "no battery is detected")
+        || time_or_percent
+            && [
+                "заряд",
+                "остал",
+                "до полной",
+                "аккумулятор",
+                "батаре",
+                "питание от сети",
+                "подключен",
+                "подключён",
+                "remaining",
+                "until full",
+                "plugged in",
+                "battery",
+                "charging",
+                "fully charged",
+                "pozosta",
+                "ładowan",
+                "zasilani",
+                "baterii",
+                "naładowan",
+            ]
+            .iter()
+            .any(|word| first.contains(word))
+}
+
+#[test]
+fn status_and_collapsed_tray_buttons_are_distinct() {
+    assert!(!offered(false, 0x8001));
+    assert!(offered(false, 0x18000));
+    assert!(!offered(true, 0x18000));
+    assert!(!offered(true, 0x8000));
+    assert!(offered(true, 0));
+    for label in [
+        "2 ч. 35 мин. до полной зарядки",
+        "Осталось 2 ч. (40%)",
+        "Динамики: 49%",
+        "Guest\nДоступ к Интернету\n\nWi-Fi\nДоступ к Интернету",
+        "Headphones (USB): 45%",
+        "Home\r\nInternet access",
+        "Słuchawki: 35%",
+        "42% remaining",
+        "Guest\nBrak dostępu do Internetu",
+        "WiFi",
+    ] {
+        assert!(system_status(true, label), "{label}");
+        assert!(!system_status(false, label));
+    }
+    for name in ["Happ", "Bluetooth Devices", "WiFi Manager", "Proton VPN", "Network Monitor", "GPU: 40%", "Audio Editor", "Chat (5)", "Battery Buddy", "Drive Sync: 100%"] {
+        assert!(!system_status(true, name), "{name}");
+    }
+}
+
 pub fn bluetooth_icon(name: &str) -> bool {
     // An app may mention a Bluetooth device in its status text.
     matches!(product(name).as_deref(), Some("bluetooth" | "bluetooth devices" | "устройства bluetooth" | "urządzenia bluetooth"))
@@ -300,6 +433,40 @@ enum Gesture {
 }
 
 impl Button {
+    // At sign-in the hidden Explorer toolbar can be 0×0 until the first
+    // native open. Never synthesize a click outside an empty client area.
+    fn collapsed_default(self, permit: &TrayPermit, h: HWND) -> bool {
+        use windows::core::Interface;
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
+        if tray_toolbar(false) != Some((h, self.owner)) || self.index < 1 {
+            return false;
+        }
+        unsafe {
+            let mut raw = std::ptr::null_mut();
+            if AccessibleObjectFromWindow(h, OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut raw).is_err() || raw.is_null() {
+                return false;
+            }
+            let a = IAccessible::from_raw(raw);
+            let child = VARIANT::from(self.index);
+            let (mut x, mut y, mut w, mut height) = (0, 0, 0, 0);
+            if unavailable(&a, &child, false)
+                || a.accLocation(&mut x, &mut y, &mut w, &mut height, &child).is_err()
+                || w <= 0
+                || height <= 0
+                || x.saturating_add(w / 2) != self.x
+                || y.saturating_add(height / 2) != self.y
+                || !a.get_accName(&child).is_ok_and(|s| label_hash(&s.to_string()) == self.label)
+                || !permit.active()
+                || !belongs(h, self.owner)
+            {
+                return false;
+            }
+            let _ = AllowSetForegroundWindow(self.owner);
+            a.accDoDefaultAction(&child).is_ok()
+        }
+    }
+
     fn send(self, permit: &TrayPermit, gesture: Gesture) -> bool {
         use windows::Win32::Foundation::POINT;
         use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -316,12 +483,13 @@ impl Button {
                 || GetClientRect(h, &mut client).is_err()
                 || p.x < 0
                 || p.y < 0
-                || p.x >= client.right
-                || p.y >= client.bottom
                 || p.x > 32767
                 || p.y > 32767
             {
                 return false;
+            }
+            if p.x >= client.right || p.y >= client.bottom {
+                return client.right == 0 && client.bottom == 0 && gesture == Gesture::Left && self.collapsed_default(permit, h);
             }
             let point = LPARAM((p.x | (p.y << 16)) as isize);
             let (down, up, button) = match gesture {
@@ -364,8 +532,86 @@ fn focus(window: isize) -> Focus {
     (window, smooth_platform::wins::pid(HWND(window as _)))
 }
 
+struct TrayRequest {
+    action: TrayAction,
+    permit: TrayPermit,
+    icon: BackgroundIcon,
+    exe: Option<String>,
+}
+
+// Repeated presses can arrive before Explorer has resolved the first
+// button. Keep at most one waiting request and one in progress.
+#[derive(Default)]
+pub struct TrayClicks {
+    pending: std::sync::Arc<std::sync::Mutex<Option<TrayRequest>>>,
+    wake: Option<std::sync::mpsc::SyncSender<()>>,
+    previous: Option<(TrayAction, (u64, u64))>,
+}
+
+impl TrayClicks {
+    pub fn capture(&mut self, right: bool, double: bool, before: isize, icon: &BackgroundIcon) -> TrayAction {
+        let mut action = TrayAction::capture(right, double, before);
+        action.paired = self.pair(action, icon, smooth_platform::tray::double_click_time());
+        action
+    }
+
+    fn pair(&mut self, action: TrayAction, icon: &BackgroundIcon, interval: Duration) -> bool {
+        let previous = self.previous.take();
+        if action.gesture != Gesture::Left {
+            return false;
+        }
+        let identity = (label_hash(&icon.key), label_hash(&icon.name));
+        let paired = previous.is_some_and(|(first, key)| {
+            key == identity
+                && first.sequence.wrapping_add(1) == action.sequence
+                && first.before.unwrap_or(first.foreground) == action.before.unwrap_or(action.foreground)
+                && action.at.saturating_duration_since(first.at) < interval
+        });
+        if !paired {
+            self.previous = Some((action, identity));
+        }
+        paired
+    }
+
+    pub fn submit(&mut self, link: &crate::jobs::Link, action: TrayAction, permit: TrayPermit, icon: BackgroundIcon, exe: Option<String>) {
+        use std::sync::mpsc::{sync_channel, TrySendError};
+        if self.wake.is_none() {
+            let (tx, rx) = sync_channel(1);
+            let pending = self.pending.clone();
+            let link = link.clone();
+            smooth_platform::util::thread("tray action", move || {
+                let mut last = None;
+                while rx.recv().is_ok() {
+                    let request = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let Some(TrayRequest { action, permit, icon, exe }) = request else { continue };
+                    if !action.invoke(&permit, &icon, exe.as_deref(), &mut last) {
+                        link.send(crate::jobs::Msg::TrayUnavailable(permit));
+                    }
+                }
+            });
+            self.wake = Some(tx);
+        }
+        let mut slot = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(TrayRequest { action, permit, icon, exe });
+        // A full wake channel already covers the latest contents of the slot.
+        if let Some(Err(TrySendError::Disconnected(()))) = self.wake.as_ref().map(|w| w.try_send(())) {
+            self.wake = None;
+            if let Some(request) = slot.take() {
+                link.send(crate::jobs::Msg::TrayUnavailable(request.permit));
+            }
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.previous = None;
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        TRAY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct TrayAction {
+    paired: bool,
     gesture: Gesture,
     sequence: usize,
     at: Instant,
@@ -413,7 +659,7 @@ impl TrayAction {
         } else {
             Gesture::Left
         };
-        Self { gesture, sequence, at: Instant::now(), foreground, before }
+        Self { gesture, sequence, at: Instant::now(), foreground, before, paired: false }
     }
 
     fn current(&mut self, sequence: usize, foreground: Focus) -> bool {
@@ -428,9 +674,7 @@ impl TrayAction {
         self.foreground == foreground
     }
 
-    fn post(self, permit: &TrayPermit, button: Button, gesture: Gesture) -> Delivery {
-        static LAST: std::sync::Mutex<Option<Press>> = std::sync::Mutex::new(None);
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    fn post(self, permit: &TrayPermit, button: Button, gesture: Gesture, last: &mut Option<Press>) -> Delivery {
         if self.sequence != TRAY_SEQUENCE.load(Ordering::Relaxed) {
             return Delivery::Complete;
         }
@@ -460,7 +704,7 @@ impl TrayAction {
 
     /// COM worker. The path only identifies a window to observe. Only
     /// Explorer can dispatch clicks, never launch or focus by tooltip.
-    pub fn invoke(self, permit: &TrayPermit, wanted: &BackgroundIcon, exe: Option<&str>) -> bool {
+    fn invoke(self, permit: &TrayPermit, wanted: &BackgroundIcon, exe: Option<&str>, last: &mut Option<Press>) -> bool {
         use smooth_platform::wins;
         let mut action = self;
         let mut current = || permit.active() && action.at.elapsed() < Duration::from_secs(1) && action.current(TRAY_SEQUENCE.load(Ordering::Relaxed), focus(wins::foreground()));
@@ -469,12 +713,15 @@ impl TrayAction {
         }
         let active = self.before.unwrap_or(self.foreground).1;
         let observe = || exe.and_then(|path| wins::tray_window(path, active));
-        let window = if self.gesture == Gesture::Left { observe() } else { None };
+        // If the first press made it to Explorer, Press::next completes it
+        // once. Otherwise dispatch recreates both halves of the gesture.
+        let gesture = if self.paired { Gesture::Double } else { self.gesture };
+        let window = if gesture == Gesture::Left { observe() } else { None };
         dispatch(
-            self.gesture,
+            gesture,
             current,
             || locate(permit, wanted),
-            |b, g| self.post(permit, b, g),
+            |b, g| self.post(permit, b, g, last),
             || {
                 let Some(w) = window else { return false };
                 let delay = smooth_platform::tray::double_click_time() / 3;
@@ -525,11 +772,15 @@ fn dispatch(
 
 // Enumerate even while the flyout is hidden. Keep the COM interface local
 // to this visit and re-resolve the physical button before each gesture.
-fn visit_background(permit: &TrayPermit, primary: bool, mut visit: impl FnMut(Button, BackgroundIcon) -> bool) -> bool {
+fn visit_background(permit: &TrayPermit, primary: bool, visit: impl FnMut(Button, BackgroundIcon) -> bool) -> bool {
+    !checking() && enumerate_buttons(permit, primary, visit)
+}
+
+fn enumerate_buttons(permit: &TrayPermit, primary: bool, mut visit: impl FnMut(Button, BackgroundIcon) -> bool) -> bool {
     use windows::core::Interface;
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
-    if checking() || !permit.active() {
+    if !permit.active() {
         return false;
     }
     unsafe {
@@ -545,7 +796,7 @@ fn visit_background(permit: &TrayPermit, primary: bool, mut visit: impl FnMut(Bu
                 return false;
             }
             let child = VARIANT::from(i);
-            if unavailable(&a, &child) {
+            if unavailable(&a, &child, primary) {
                 continue;
             }
             let (mut x, mut y, mut w, mut h) = (0, 0, 0, 0);
@@ -554,6 +805,9 @@ fn visit_background(permit: &TrayPermit, primary: bool, mut visit: impl FnMut(Bu
             }
             let Ok(label) = a.get_accName(&child) else { continue };
             let text = label.to_string();
+            if system_status(primary, &text) {
+                continue;
+            }
             let name: String = text.lines().next().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(96).collect();
             if name.is_empty() {
                 continue;
@@ -567,18 +821,55 @@ fn visit_background(permit: &TrayPermit, primary: bool, mut visit: impl FnMut(Bu
                 // MSAA exposes mutable child indices. Recheck the selected
                 // child after resolving its label, including its full bounds.
                 let bounds = (x, y, w, h);
-                return !unavailable(&a, &child) && a.accLocation(&mut x, &mut y, &mut w, &mut h, &child).is_ok() && (x, y, w, h) == bounds && a.get_accName(&child).is_ok_and(|s| s == label);
+                return !unavailable(&a, &child, primary) && a.accLocation(&mut x, &mut y, &mut w, &mut h, &child).is_ok() && (x, y, w, h) == bounds && a.get_accName(&child).is_ok_and(|s| s == label);
             }
         }
     }
     false
 }
 
+#[test]
+#[ignore = "reads the current Explorer toolbars without invoking any action"]
+fn native_background_inventory() {
+    unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) }.ok().unwrap();
+    let session = TraySession::default();
+    let permit = session.permit();
+    for primary in [false, true] {
+        let mut keys = std::collections::HashSet::new();
+        let mut radios = 0;
+        enumerate_buttons(&permit, primary, |b, i| {
+            assert!(b.index > 0 && b.owner != 0);
+            assert!(keys.insert(i.key));
+            radios += usize::from(bluetooth_icon(&i.name));
+            false
+        });
+        eprintln!("Windows tray primary={primary} retained={} bluetooth={radios}", keys.len());
+    }
+    unsafe { windows::Win32::System::Com::CoUninitialize() };
+}
+
 pub fn resolve_icons(st: &crate::state::State, icons: &mut [BackgroundIcon]) -> Vec<String> {
     let mut promoted = Vec::new();
-    for icon in icons {
-        let Some(name) = product(&icon.name) else { continue };
-        icon.app = promoted_apps(st, std::slice::from_ref(&name)).into_iter().next();
+    if icons.is_empty() {
+        return promoted;
+    }
+    // Only keep names actually present on the two toolbars. Normalize
+    // Unicode once per app, regardless of the number of tray buttons.
+    let mut names: Vec<_> = icons.iter().map(|icon| product(&icon.name).map(|name| Product { name, owner: None, ambiguous: false })).collect();
+    for app in st.apps.iter().filter(|a| !a.id.is_empty()) {
+        let listed = fold_product(&app.name);
+        let target = std::path::Path::new(&app.target);
+        let exe = if target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) { target.file_stem().and_then(|stem| stem.to_str()).map(fold_product) } else { None };
+        for wanted in names.iter_mut().flatten() {
+            wanted.consider(&app.id, &listed, exe.as_deref());
+        }
+    }
+    for (icon, label) in icons.iter_mut().zip(names) {
+        icon.app = None;
+        let Some(Product { name, owner, ambiguous }) = label else { continue };
+        if !ambiguous {
+            icon.app = owner.map(str::to_owned);
+        }
         if icon.primary() {
             if let Some(id) = &icon.app {
                 if promoted.contains(id) {
@@ -604,34 +895,58 @@ fn product(label: &str) -> Option<String> {
     (name.len() >= 2 && name.len() <= 80 && !name.contains(['\\', '/', ':'])).then(|| name.to_lowercase())
 }
 
-pub fn promoted_apps(st: &crate::state::State, names: &[String]) -> Vec<String> {
-    let mut ids = Vec::new();
-    // Only resolve exact, unambiguous product names against the local app
-    // catalogue. In particular a network name is not a launch command.
-    for name in names {
-        // The tray tooltip can include “Desktop” even when AppsFolder and
-        // the program's executable both use the shorter product name.
-        let mut matches = st.apps.iter().filter(|app| {
-            if app.id.is_empty() {
-                return false;
-            }
-            let listed = app.name.to_lowercase();
-            if listed == *name {
-                return true;
-            }
-            if !app.target.to_ascii_lowercase().ends_with(".exe") {
-                return false;
-            }
-            let exe = smooth_platform::util::file_stem(&app.target).to_lowercase();
-            exe == *name || (exe == listed && name.strip_suffix(" desktop") == Some(listed.as_str()))
-        });
-        let Some(app) = matches.next() else { continue };
-        if matches.any(|other| other.id != app.id) || ids.contains(&app.id) {
-            continue;
-        }
-        ids.push(app.id.clone());
+struct Product<'a> {
+    name: String,
+    owner: Option<&'a str>,
+    ambiguous: bool,
+}
+
+fn fold_product(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.is_ascii() {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.to_lowercase())
     }
-    ids
+}
+
+impl<'a> Product<'a> {
+    fn consider(&mut self, id: &'a str, listed: &str, exe: Option<&str>) {
+        if self.ambiguous {
+            return;
+        }
+        let name = self.name.as_str();
+        let same = listed.eq_ignore_ascii_case(name)
+            || exe.is_some_and(|e| e.eq_ignore_ascii_case(name) || name.strip_suffix(" desktop").is_some_and(|n| e.eq_ignore_ascii_case(n) && listed.eq_ignore_ascii_case(n)));
+        if same {
+            self.ambiguous = self.owner.is_some_and(|owner| owner != id);
+            self.owner = Some(id);
+        }
+    }
+}
+
+pub fn same_buttons(current: &[BackgroundIcon], incoming: &[BackgroundIcon]) -> bool {
+    current.len() == incoming.len() && current.iter().zip(incoming).all(|(a, b)| a.key == b.key && a.name == b.name)
+}
+
+#[cfg(test)]
+fn promoted_apps(st: &crate::state::State, names: &[String]) -> Vec<String> {
+    let mut icons = names.iter().enumerate().map(|(i, name)| BackgroundIcon { key: icon_key(name, i, true), name: name.clone(), app: None }).collect::<Vec<_>>();
+    resolve_icons(st, &mut icons)
+}
+
+#[test]
+fn refresh_ignores_only_inferred_app_ids() {
+    let a = BackgroundIcon { key: "one".into(), name: "Chat".into(), app: Some("local".into()) };
+    let b = BackgroundIcon { key: "two".into(), name: "Chat".into(), app: None };
+    let current = [a.clone(), b.clone()];
+    let mut incoming = [BackgroundIcon { app: None, ..a }, b];
+    assert!(same_buttons(&current, &incoming));
+    assert!(!same_buttons(&current, &incoming[..1]));
+    incoming.swap(0, 1);
+    assert!(!same_buttons(&current, &incoming));
+    incoming.swap(0, 1);
+    incoming[0].name.push_str(" (2)");
+    assert!(!same_buttons(&current, &incoming));
 }
 
 pub fn settings(c: &mut Config) {
@@ -749,8 +1064,44 @@ mod tests {
         assert!(!dispatch(Left, || true, || None, |_, _| unreachable!(), || unreachable!(), || unreachable!()));
     }
 
+    #[test]
+    fn fast_presses_pair_before_explorer_answers_but_never_cross_icons_or_focus() {
+        let mut clicks = TrayClicks::default();
+        let icon = BackgroundIcon { key: "a".into(), name: "Chat".into(), app: None };
+        let interval = Duration::from_millis(500);
+        let first = action();
+        let second = TrayAction { sequence: 8, at: first.at + Duration::from_millis(25), ..first };
+        for (next, key, name, pair) in [
+            (second, "a", "Chat", true),
+            (TrayAction { before: None, foreground: (20, 22), ..second }, "a", "Chat", true),
+            (second, "b", "Chat", false),
+            (second, "a", "Chat (2)", false),
+            (TrayAction { sequence: 9, ..second }, "a", "Chat", false),
+            (TrayAction { gesture: Gesture::Right, ..second }, "a", "Chat", false),
+            (TrayAction { before: None, ..second }, "a", "Chat", false),
+            (TrayAction { at: first.at + interval, ..second }, "a", "Chat", false),
+        ] {
+            clicks.previous = None;
+            assert!(!clicks.pair(first, &icon, interval));
+            assert_eq!(clicks.pair(next, &BackgroundIcon { key: key.into(), name: name.into(), app: None }, interval), pair);
+        }
+    }
+
+    #[test]
+    fn a_busy_tray_worker_only_keeps_the_latest_click() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (link, _) = crate::jobs::Link::new(0);
+        let session = TraySession::default();
+        let mut clicks = TrayClicks { wake: Some(tx), ..Default::default() };
+        for sequence in 0..50 {
+            clicks.submit(&link, TrayAction { sequence, ..action() }, session.permit(), BackgroundIcon::default(), None);
+        }
+        assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(clicks.pending.lock().unwrap().as_ref().unwrap().action.sequence, 49);
+    }
+
     fn action() -> TrayAction {
-        TrayAction { gesture: Gesture::Left, sequence: 7, at: Instant::now(), foreground: (10, 11), before: Some((20, 22)) }
+        TrayAction { paired: false, gesture: Gesture::Left, sequence: 7, at: Instant::now(), foreground: (10, 11), before: Some((20, 22)) }
     }
 
     #[test]
@@ -795,6 +1146,24 @@ mod tests {
         assert_eq!(press.next(&a, Button { label: 27, ..BUTTON }, interval), Some(Gesture::Left));
         assert_eq!(press.next(&TrayAction { sequence: 8, ..a }, BUTTON, interval), Some(Gesture::Left));
         assert_eq!(press.next(&TrayAction { at: a.at + interval, ..a }, BUTTON, interval), Some(Gesture::Left));
+    }
+
+    #[test]
+    fn localized_tray_names_track_changes_to_the_catalogue() {
+        use smooth_platform::apps::App;
+        let mut st = crate::state::State::new(Config::default(), smooth_platform::util::SystemLook::preview(true));
+        let app = |id: &str| App { id: id.into(), name: "ЗАМЕТКИ".into(), target: r"D:\Programs\Заметки.EXE".into(), ..Default::default() };
+        st.apps.extend([app("app"), app("app"), app("")]);
+        let mut icons = [BackgroundIcon { key: icon_key("заметки", 0, true), name: "Заметки Desktop — 2".into(), app: None }];
+        assert_eq!(resolve_icons(&st, &mut icons), ["app"]);
+        st.apps.push(app("other"));
+        assert!(resolve_icons(&st, &mut icons).is_empty());
+        assert_eq!(icons[0].app, None);
+        st.apps.pop();
+        assert_eq!(resolve_icons(&st, &mut icons), ["app"]);
+        icons[0].name = r"D:\Private".into();
+        assert!(resolve_icons(&st, &mut icons).is_empty());
+        assert_eq!(icons[0].app, None);
     }
 
     #[test]

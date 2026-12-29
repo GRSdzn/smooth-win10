@@ -26,7 +26,7 @@ pub struct At {
 
 impl App {
     pub fn act(&mut self, a: Act, at: At) {
-        if self.run.trial && matches!(a, Act::Autostart(_) | Act::ClaudeSetup | Act::Update | Act::Uninstall(_)) {
+        if self.run.trial && matches!(a, Act::ClaudeSetup | Act::Update | Act::Uninstall(_)) {
             self.say("Smooth Win10", tr("Unavailable in portable preview"));
             return;
         }
@@ -41,6 +41,9 @@ impl App {
             if self.run.hands_off || at.slot != Slot::Menu || !matches!(current,Some(What::Menu(Menu::ConfirmEnd(open))) if std::sync::Arc::ptr_eq(open, request)) {
                 return;
             }
+        }
+        if matches!(&a, Act::App(_) | Act::Launch(_) | Act::NewWindow(_) | Act::Window(_) | Act::Admin(_)) {
+            crate::minrect::cancel();
         }
         // A menu is gone once something was chosen from it.
         if at.slot == Slot::Menu {
@@ -105,7 +108,7 @@ impl App {
             }
             Act::Close => self.close(true),
 
-            Act::App(id) => self.app(&id, at.monitor),
+            Act::App(id) => self.app(&id, at),
             Act::Windows(id) => self.open(What::Windows(id), Some(at.monitor), Some(at.from)),
             Act::Launch(id) => self.launch(id, false),
             Act::Admin(id) => self.launch(id, true),
@@ -200,8 +203,9 @@ impl App {
                 }
             }
             Act::Window(h) => {
+                let from_dock = matches!(self.panel(), Some(What::Windows(_) | What::Widget(smooth_core::config::Island::Apps)));
                 self.close(false);
-                self.activate_target(h);
+                self.activate_from(h, from_dock.then_some(at));
             }
             Act::CloseWindow(h) => {
                 self.close_current(h);
@@ -279,6 +283,10 @@ impl App {
                 }
             }
             Act::HomeOverview => {
+                if self.panel() != Some(&What::Home) {
+                    self.open(What::Home, Some(at.monitor), None);
+                    self.st.home_overview = false;
+                }
                 self.commit_field();
                 self.set_field(None);
                 self.st.home_overview = !self.st.home_overview;
@@ -297,6 +305,15 @@ impl App {
                     self.dirty |= topic::VIEW;
                 } else {
                     self.act(Act::OpenActionCentre, at);
+                }
+            }
+            Act::Projection(wireless) => {
+                if self.run.hands_off || crate::win10::checking() {
+                    return;
+                }
+                self.close(false);
+                if !smooth_platform::keys::projection(wireless) {
+                    self.say(tr("Display"), if wireless { "Win + K" } else { "Win + P" });
                 }
             }
             Act::OpenActionCentre => {
@@ -434,6 +451,19 @@ impl App {
                 }
             }
 
+            Act::Vpn(profile) => {
+                if !self.vpn_panel_active() || self.st.vpn_pending.is_some() || !self.st.vpn.items.contains(&profile) {
+                    return;
+                }
+                self.st.vpn_pending = Some(profile.id);
+                self.st.vpn_error = None;
+                self.dirty |= topic::NET;
+                let link = self.link.clone();
+                util::thread("vpn-dialog", move || {
+                    let result = smooth_platform::vpn::change(&profile);
+                    link.send(jobs::Msg::VpnDone(profile.id, result));
+                });
+            }
             Act::Wifi(on) | Act::Bluetooth(on) => {
                 let device = if matches!(a, Act::Wifi(_)) { net::Device::Wifi } else { net::Device::Bluetooth };
                 if self.run.hands_off || self.st.net.switching.is_some() {
@@ -536,15 +566,11 @@ impl App {
                 self.st.screen_day = d.clamp(-59, 0);
                 self.dirty |= topic::VIEW | topic::SCREEN;
             }
+            Act::Url(u) if u == "ms-screenclip:" => self.open_screen_clip(),
             Act::Url(u) => {
                 self.expect();
                 self.close(false);
-                let shot = u.starts_with("ms-screenclip:");
                 util::thread("open", move || {
-                    if shot {
-                        // Our own panel should not be in the picture.
-                        std::thread::sleep(Duration::from_millis(350));
-                    }
                     util::open(&u);
                 });
             }
@@ -637,10 +663,13 @@ impl App {
                 }
             }
             Act::Autostart(on) => {
-                if let Err(e) = crate::install::set_autostart(on) {
+                if !self.run.explicit_local_io(crate::win10::checking()) || self.panel() != Some(&What::Settings(Page::General)) {
+                    return;
+                }
+                if let Err(e) = crate::login::set(on) {
                     self.say(tr("That did not work"), &e.message());
                 }
-                self.st.autostart = crate::install::autostart();
+                self.st.login = crate::login::status();
                 self.dirty |= topic::VIEW;
             }
             Act::ClaudeSetup => {
@@ -721,7 +750,7 @@ impl App {
                 let right = matches!(a, Act::BackgroundMenu(_));
                 let Some(icon) = self.st.background.iter().find(|x| x.layout_key() == key).cloned() else { return };
                 let double = matches!(a, Act::DoubleBackground(_)) || !right && self.st.cfg.bar.tray_double.contains(&icon.key);
-                let action = crate::win10::TrayAction::capture(right, double, self.before());
+                let action = self.tray_clicks.capture(right, double, self.before(), &icon);
                 if !right && !double && icon.app.is_none() && crate::win10::bluetooth_icon(&icon.name) {
                     self.open(What::Quick(Quick::Bluetooth), Some(at.monitor), None);
                     return;
@@ -730,19 +759,14 @@ impl App {
                 // The exact Explorer button owns the action. Its caption
                 // alone is insufficient to identify a window to activate.
                 self.close(false);
-                let link = self.link.clone();
-                util::thread("tray action", move || {
-                    if !action.invoke(&permit, &icon, exe.as_deref()) {
-                        link.send(jobs::Msg::TrayUnavailable(permit));
-                    }
-                });
+                self.tray_clicks.submit(&self.link, action, permit, icon, exe);
                 self.later(Tick::Promoted, 350);
             }
             Act::Win10Tray if self.st.cfg.bar.custom_tray && (self.tray_session.is_some() || self.run.hands_off) => {
                 if self.panel() == Some(&What::Quick(Quick::Tray)) {
                     self.close(true);
                 } else {
-                    self.open(What::Quick(Quick::Tray), Some(at.monitor), Some(at.from));
+                    self.open(What::Quick(Quick::Tray), Some(at.monitor), (at.slot != Slot::Menu).then_some(at.from));
                 }
             }
             Act::Win10Tray | Act::NativeTray => {
@@ -804,16 +828,36 @@ impl App {
     }
 
     pub(crate) fn activate_target(&mut self, target: WindowTarget) {
+        self.activate_from(target, None);
+    }
+
+    fn activate_from(&mut self, target: WindowTarget, at: Option<At>) {
         if target.current(&self.st.wins) {
+            if let Some(at) = at {
+                self.dock_transition(at, "", target, false);
+            }
             wins::activate(target.hwnd);
         } else {
             self.after(Tick::Windows, 0);
         }
     }
 
+    // Only Windows animates the window. Supply the location of the actual
+    // app button just before the asynchronous minimize/restore request.
+    fn dock_transition(&self, at: At, id: &str, target: WindowTarget, minimize: bool) -> bool {
+        if self.run.hands_off || self.game || !self.st.cfg.bar.window_flight || self.covered.contains(&at.monitor) || self.motion.reduced || !self.st.animates() || self.st.strong_contrast() {
+            return false;
+        }
+        let Some(screen) = self.screens.iter().find(|s| s.m.id == at.monitor) else { return false };
+        let direct = (at.slot == Slot::Bar(smooth_core::config::Island::Apps)).then_some(at.from);
+        let id = self.st.owner.get(&target.hwnd).map_or(id, String::as_str);
+        let Some(origin) = screen.launch_origin(id, direct) else { return false };
+        crate::minrect::arm(target, at.monitor, origin, minimize)
+    }
+
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
-    fn app(&mut self, id: &str, monitor: isize) {
-        let windows = self.st.windows_on(id, monitor);
+    fn app(&mut self, id: &str, at: At) {
+        let windows = self.st.windows_on(id, at.monitor);
         let Some(&first) = windows.first() else {
             return self.launch(id.to_string(), false);
         };
@@ -826,11 +870,12 @@ impl App {
             self.after(Tick::Windows, 0);
             return;
         }
+        if !self.dock_transition(at, id, target, minimize) {
+            self.poke(id, if minimize { Poke::Dip } else { Poke::Select });
+        }
         if minimize {
-            self.poke(id, Poke::Dip);
             wins::minimize(target.hwnd);
         } else {
-            self.poke(id, Poke::Select);
             wins::activate(target.hwnd);
         }
     }

@@ -64,7 +64,7 @@ pub fn draw(ui: &mut Ui, step: u8) {
                     let on = !(g.win_key && g.alt_tab);
                     Act::Set(Rc::new(move |c| (c.general.win_key, c.general.alt_tab) = (on, on)))
                 }),
-                (tr("Start with Windows"), tr("Be there right after signing in"), st.autostart, Act::Autostart(!st.autostart)),
+                (tr("Start with Windows"), tr("Be there right after signing in"), st.login.registered(), Act::Autostart(!st.login.registered())),
             ];
             for (t, s, on, act) in rows {
                 let r = a.cut_top(60.0).inset(0.0, 4.0);

@@ -57,6 +57,7 @@ namespace SmoothWin10.Tools {
         [DllImport("user32.dll")] static extern bool GetMonitorInfoW(IntPtr monitor, ref Info info);
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr window);
+        [DllImport("user32.dll")] static extern bool IsWindowArranged(IntPtr window);
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
         [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int attr, out Rect bounds, int bytes);
@@ -69,6 +70,10 @@ namespace SmoothWin10.Tools {
         public int Samples, ScreenChanges, WorkAreaChanges, ReservedBottomMinPx, ReservedBottomMaxPx;
         public int MaximizedSamples, BackgroundSamples, ComparablePairs, WindowBottomChanges;
         public int? MaximizedGapMinPx, MaximizedGapMaxPx;
+        public int SnapPairSamples;
+        public int? SnapLeftMinPx, SnapLeftMaxPx, SnapRightMinPx, SnapRightMaxPx;
+        IntPtr leftPane, rightPane;
+        uint leftOwner, rightOwner;
         Rect lastScreen, lastWork;
         IntPtr lastWindow, fallback;
         uint lastOwner, fallbackOwner;
@@ -100,18 +105,56 @@ namespace SmoothWin10.Tools {
             Samples++;
         }
         // Only frame geometry on the current virtual desktop is relevant.
-        static bool Frame(IntPtr h, IntPtr primary, out uint pid, out Rect bounds) {
+        static bool Frame(IntPtr h, IntPtr primary, out uint pid, out Rect bounds, bool snapped = false) {
             pid = 0;
             bounds = new Rect();
             int hidden;
             uint confirmed;
-            return h != IntPtr.Zero && IsZoomed(h) && !IsIconic(h) && IsWindowVisible(h)
+            return h != IntPtr.Zero && (snapped ? IsWindowArranged(h) : IsZoomed(h)) && !IsIconic(h) && IsWindowVisible(h)
                 && MonitorFromWindow(h, 0) == primary
                 && GetWindowThreadProcessId(h, out pid) != 0 && pid != 0
                 && DwmGetWindowAttribute(h, Cloaked, out hidden, sizeof(int)) == 0 && hidden == 0
                 && DwmGetWindowAttribute(h, ExtendedFrameBounds, out bounds, Marshal.SizeOf(typeof(Rect))) == 0
                 && bounds.Right > bounds.Left && bounds.Bottom > bounds.Top
                 && GetWindowThreadProcessId(h, out confirmed) != 0 && pid == confirmed;
+        }
+        static bool Side(Rect r, Rect work, bool left) {
+            // Do not assume the expected gap. Exclude top/bottom quarters.
+            if (Math.Abs(r.Top - work.Top) > 2 || (long)(r.Bottom - r.Top) * 4 < (long)(work.Bottom - work.Top) * 3) return false;
+            return left ? Math.Abs(r.Left - work.Left) <= 2 && r.Right < work.Right - 2
+                        : Math.Abs(r.Right - work.Right) <= 2 && r.Left > work.Left + 2;
+        }
+        void FindPair(IntPtr primary, Rect work) {
+            try {
+                // Check availability outside the native enumeration callback.
+                IsWindowArranged(GetForegroundWindow());
+            } catch (EntryPointNotFoundException) { return; }
+            EnumWindows(delegate(IntPtr h, IntPtr ignored) {
+                Rect r;
+                uint owner;
+                if (!Frame(h, primary, out owner, out r, true)) return true;
+                if (leftPane == IntPtr.Zero && Side(r, work, true)) { leftPane = h; leftOwner = owner; }
+                if (rightPane == IntPtr.Zero && Side(r, work, false)) { rightPane = h; rightOwner = owner; }
+                return leftPane == IntPtr.Zero || rightPane == IntPtr.Zero;
+            }, IntPtr.Zero);
+        }
+        void SamplePair(IntPtr primary, Info info) {
+            if (Samples == 0) FindPair(primary, info.Work);
+            if (leftPane == IntPtr.Zero || rightPane == IntPtr.Zero) return;
+            Rect left, right;
+            uint a, b;
+            if (!Frame(leftPane, primary, out a, out left, true) || a != leftOwner
+                || !Frame(rightPane, primary, out b, out right, true) || b != rightOwner) return;
+            RecordPair(info.Screen, info.Work, left, right);
+        }
+        public void RecordPair(Rect screen, Rect work, Rect left, Rect right) {
+            if (!Side(left, work, true) || !Side(right, work, false) || Math.Abs(left.Right - right.Left) > 4) return;
+            int x = screen.Bottom - left.Bottom, y = screen.Bottom - right.Bottom;
+            SnapLeftMinPx = Math.Min(x, SnapLeftMinPx ?? x);
+            SnapLeftMaxPx = Math.Max(x, SnapLeftMaxPx ?? x);
+            SnapRightMinPx = Math.Min(y, SnapRightMinPx ?? y);
+            SnapRightMaxPx = Math.Max(y, SnapRightMaxPx ?? y);
+            SnapPairSamples++;
         }
         public void Sample() {
             IntPtr old = SetThreadDpiAwarenessContext(new IntPtr(PerMonitorAwareV2));
@@ -121,6 +164,7 @@ namespace SmoothWin10.Tools {
                 Info info = new Info { Size = Marshal.SizeOf(typeof(Info)) };
                 if (primary == IntPtr.Zero || !GetMonitorInfoW(primary, ref info) || (info.Flags & PrimaryFlag) == 0)
                     throw new InvalidOperationException("Primary display unavailable.");
+                SamplePair(primary, info);
                 IntPtr h = GetForegroundWindow();
                 Rect r;
                 uint owner;
@@ -185,6 +229,11 @@ namespace SmoothWin10.Tools {
             WindowBottomChanges = if ($area.ComparablePairs) { $area.WindowBottomChanges } else { $null }
             MaximizedGapMinPx = $area.MaximizedGapMinPx
             MaximizedGapMaxPx = $area.MaximizedGapMaxPx
+            SnapPairSamples = $area.SnapPairSamples
+            SnapLeftMinPx = $area.SnapLeftMinPx
+            SnapLeftMaxPx = $area.SnapLeftMaxPx
+            SnapRightMinPx = $area.SnapRightMinPx
+            SnapRightMaxPx = $area.SnapRightMaxPx
         }
         return
     } finally { foreach ($proc in $workers) { $proc.Dispose() } }

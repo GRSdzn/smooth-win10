@@ -65,8 +65,22 @@ pub struct EndRequest {
     pub targets: Vec<os::wins::TaskIdentity>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusPart {
+    Start,
+    Tray,
+    Network,
+    Volume,
+    Power,
+    Language,
+    Clock,
+    Weather,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Menu {
+    Status(StatusPart),
+    AppOptions(String),
     App(String),
     StartApp(String),
     AppIndex,
@@ -86,6 +100,7 @@ pub enum Menu {
     Tray(Option<Arc<EndRequest>>, String),
     TrayIcon(String),
     EditQuick(Option<smooth_core::quick_actions::Tile>),
+    ReplaceQuick(smooth_core::quick_actions::Tile),
     MoreQuick(usize),
 }
 
@@ -154,6 +169,8 @@ pub enum Slide {
     HoverZoom,
     ModuleTint(Island),
     Blur(Option<Island>),
+    MenuDensity,
+    MenuBlur,
     Timing { module: Option<Island>, show: bool, duration: bool },
 }
 
@@ -199,6 +216,8 @@ impl Slide {
             Self::IconSize => b.icon_size as u16,
             Self::ModuleTint(i) => density(b.tint_for(i, c.look.tint)),
             Self::Blur(i) => u16::from(i.map_or(b.blur, |v| b.blur_for(v))),
+            Self::MenuDensity => u16::from(b.menu_glass.density),
+            Self::MenuBlur => u16::from(b.menu_glass.blur),
             Self::Timing { module, show, duration } => {
                 let m = module.map_or(b.motion, |i| b.movement(i));
                 let t = if show { m.show } else { m.hide };
@@ -212,7 +231,7 @@ impl Slide {
         })
     }
     pub fn visual(&self) -> bool {
-        matches!(self, Self::Tint | Self::Tone | Self::IconSize | Self::ModuleTint(_) | Self::Blur(_) | Self::Timing { .. } | Self::Corners | Self::HoverZoom)
+        matches!(self, Self::Tint | Self::Tone | Self::IconSize | Self::ModuleTint(_) | Self::Blur(_) | Self::MenuDensity | Self::MenuBlur | Self::Timing { .. } | Self::Corners | Self::HoverZoom)
     }
 }
 #[cfg(test)]
@@ -345,6 +364,7 @@ pub enum Act {
     ClearNotifications,
     Notifications,
     OpenActionCentre,
+    Projection(bool),
     NotificationAccess,
     RefreshNotes,
     TestBanner,
@@ -360,6 +380,7 @@ pub enum Act {
     Result(usize),
     Session(Session),
     Wifi(bool),
+    Vpn(Arc<os::vpn::Profile>),
     Bluetooth(bool),
     Connect(String, os::net::Join),
     Disconnect(String),
@@ -884,6 +905,11 @@ pub struct State {
     pub mixer: bool,
     pub back_to_volume: bool,
     pub net: os::net::Net,
+    pub vpn: os::vpn::List,
+    pub vpn_epoch: u64,
+    pub vpn_loading: bool,
+    pub vpn_pending: Option<u128>,
+    pub vpn_error: Option<u128>,
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
     pub mode: Option<os::power::Mode>,
@@ -915,7 +941,8 @@ pub struct State {
     pub promoted: Vec<String>,
     pub background: Vec<crate::win10::BackgroundIcon>,
     pub tray_loading: bool,
-    pub start_drag: Option<(String, usize)>,
+    pub tray_slow: bool,
+    pub start_drag: Option<(String, Option<usize>)>,
     pub start_group: Option<String>,
     pub group_editor: Option<crate::start_groups::Editor>,
     pub tray_drag: Option<(String, Option<TrayDrop>)>,
@@ -966,7 +993,7 @@ pub struct State {
     pub external_screens: Vec<isize>,
     pub brightness_loading: bool,
     pub claude_ready: bool,
-    pub autostart: bool,
+    pub login: crate::login::Status,
 }
 
 impl State {
@@ -1042,6 +1069,11 @@ impl State {
             mixer: false,
             back_to_volume: false,
             net: Default::default(),
+            vpn: Default::default(),
+            vpn_epoch: 0,
+            vpn_loading: false,
+            vpn_pending: None,
+            vpn_error: None,
             battery: None,
             screens: vec![],
             mode: None,
@@ -1069,6 +1101,7 @@ impl State {
             promoted: vec![],
             background: vec![],
             tray_loading: false,
+            tray_slow: false,
             start_drag: None,
             start_group: None,
             group_editor: None,
@@ -1113,7 +1146,7 @@ impl State {
             external_screens: Vec::new(),
             brightness_loading: false,
             claude_ready: false,
-            autostart: false,
+            login: Default::default(),
         }
     }
     pub fn today(&self) -> Date {

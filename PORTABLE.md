@@ -1,10 +1,45 @@
-# Smooth Win10 · 0.3.0-beta.3
+# Smooth Win10 · 0.3.0-beta.10
 
 Windows 10 x64 · [Project](https://github.com/GRSdzn/smooth-win10) · [Original Smooth](https://github.com/fursonek/smooth/tree/v0.5.0) · [GPL-3.0-only](LICENSE)
 
 ## English
 
-Extract the ZIP to a writable folder and run **SmoothWin10.exe** with your normal user account. This unsigned beta starts alongside Windows. Right-click the bar and choose **Настройки → Общие → Язык → English** to switch languages.
+Extract the ZIP to a writable folder and run **SmoothWin10.exe** with your normal user account. A new profile in this unsigned beta starts alongside Windows. Right-click the bar and choose **Настройки → Общие → Язык → English** to switch languages.
+
+### New in beta.10
+
+- **Start.** Drag an item from **All apps** to a pinned slot or the group header. Neighbours slide aside. Drag again to reorder, or press **Esc** to cancel. Dropping on a group moves the shortcut there and keeps it in All pinned.
+- **Tray.** Drag an icon between the hidden grid and the clock. Drop it on a neighbour to change the order. The arrow accepts drops in both directions.
+- **Screenshots.** With Smooth Start handling the Windows key, **Win+Shift+S** calls the Windows screen snipping tool. Select the area in Windows.
+- **Glass.** Blur starts with the first frame and reaches the chosen level within 96 ms of animation time. A submenu leaves the other panels at their current blur level.
+
+### New in beta.9
+
+- Right-click a module or status icon for its own commands. App menus group Jump Lists, windows and pinning. Windows keeps **Alt+Tab**.
+- Right-click the clock and choose **Edit quick actions**. Pick up to 16 of 26 actions. Drag to reorder, use − to remove and + to add, or select a tile to replace it. A gear opens Windows settings.
+- Under **Appearance → Menus and settings** choose **Match bar**, **Custom** or **Solid**. Custom density and blur apply to all menus together. At high blur levels Smooth mixes in more tint to hide fine detail on Windows 10.
+
+### New in beta.8
+
+- Click the network icon for Windows VPN profiles and Wi-Fi. Windows handles sign-in. Right-click and choose **Quick settings**.
+- With auto-hide enabled in replacement mode, a pair of windows snapped left and right can use the space down to the bottom of the display.
+
+### New in beta.7
+
+Click an app icon to minimize or restore its window. When Windows requests the taskbar button position, Smooth sends the icon’s current coordinates. Windows draws one transition, even if the dock is still sliding into view. New apps use their usual opening animation. Turn this off in **Settings → Animations → Apps → Open from the dock**.
+
+### New in beta.5
+
+Fast double-clicks in the tray now survive a slow response from Explorer. The grid holds its positions while you press or drag an icon. Taskbar links for different profiles keep their original arguments. While the bar is hidden, the countdown can sleep until the alarm.
+
+### Startup and recovery
+
+In **Settings → General → Windows**, choose how Smooth starts. Both switches are off in a new profile.
+
+- **Replace the taskbar on launch** applies on double-click and at sign-in. Use `--try` to preview or `--replace` for one session.
+- **Start with Windows** registers this copy for your account. Turn it off before moving or deleting the folder. Windows controls launch timing and may disable the entry in Task Manager.
+
+Smooth waits for its first frame and a recovery process before hiding the main Windows taskbar. If Explorer restarts, Smooth checks the new taskbar for up to 15 seconds. If the check fails, use **Replace** after Explorer is ready. Right-click a remaining block to reach Start or tray controls when their usual block is hidden.
 
 ### New in beta.3
 
@@ -15,8 +50,7 @@ When you scroll through windows or pinned apps, Smooth redraws only the visible 
 | What you want to do | How |
 | --- | --- |
 | Group your work apps | With the Start search field empty, press **Ctrl+Shift+G**. Right-click an app to add it. **Ctrl+G** opens the group menu, **Ctrl+Tab** cycles groups and **F2** renames the current group. Create up to 12 groups |
-| Find a window by title | Open Start or click the clock, then press **F6** and type a title. In **Apps**, choose live previews, icons or a list. Windows keeps **Alt+Tab** |
-| Choose the buttons below notifications | In **Calendar and widgets → Quick actions**, choose up to eight of the 16 actions and drag to reorder them |
+| Choose the buttons below notifications | In **Quick actions**, choose up to 16 of the 26 actions and drag to reorder them |
 | Arrange a second display | Open Bar settings on that display and enable **Separate widgets on this display**. The left widgets get their own selection, order and width. Replacement still applies to the primary taskbar only |
 | Test a transition | On **Animations**, select a module, change the reveal and hide curves and press **Ctrl+Enter** |
 | Check resource use | **About → Measure for 15 seconds** reports the bar process, memory, handles and UI preparation time. **F1** opens the shortcut guide |
@@ -37,9 +71,9 @@ Right-click a widget to hide it. Restore the widget in **Settings → Bar**.
 
 Click the track on the left for playback controls. Players can offer seeking, previous and next tracks, or multiple sources. Right-click the track and select **Hide player on the bar** to keep timers and banners visible. Turn it back on under **Settings → Bar → Media player**.
 
-Drag an icon from the tray grid onto the clock area to pin it. Dragging a pinned icon opens the grid automatically. Drop it there or on the arrow to hide it. You can also middle-click an icon or use the button in its corner. Smooth stores these choices in its own profile. The **Windows** button opens Explorer’s flyout for app-specific menus. To use it by default, turn off **Settings → Bar → Custom tray**.
+Drag a hidden icon onto the clock area to pin it. Dragging a pinned icon opens the grid automatically. Drop it on the grid or arrow to hide it. Middle-click also toggles a pin. Smooth saves the order in its profile. For Explorer’s list by default, turn off **Settings → Bar → Custom tray**.
 
-Click a tray icon to open its app or device list. Right-click for the app’s menu. Use **Ctrl + click** for a one-off double-click or **… → Always double-click** to remember it for one icon. **Shift + right-click the arrow** opens the Windows overflow.
+Click a tray icon to open its app or device list. Right-click for the app’s menu. Use **Ctrl + click** for a one-off double-click or **Ctrl + right-click → Always double-click** to remember it for one icon. **Shift + right-click the arrow** opens the Windows overflow.
 
 In replacement mode press **Win** to open or close Smooth Start. To return to Windows Start, turn off **Settings → Start and search → Open Smooth Start with Win**. Windows keeps Win+E, Win+Space and Alt+Tab. **All apps** includes registered shortcuts to websites and manuals. The row setting controls how many rows are visible at once.
 
@@ -69,7 +103,7 @@ Control messages and banners in **Settings → Notifications**. With Windows per
 
 If a notification is also missing from Win+A, check the sender’s settings. In apps with their own popups, such as Telegram Desktop, choose Windows notifications to include them in Smooth.
 
-Click the speaker for the slider or right-click it for the mixer. Scroll with Shift for 1% steps.
+Click the speaker for the slider or right-click it and choose **Volume mixer**. Scroll with Shift for 1% steps.
 
 In replacement mode, auto-hide gives maximized windows the primary taskbar space until Smooth restores Explorer’s bar. Hovering leaves the work area unchanged.
 
@@ -79,7 +113,42 @@ Close Smooth before moving or updating it. Keep the adjacent `.data` folder for 
 
 ## Русский
 
-Распакуйте ZIP в папку с правом записи и запустите **SmoothWin10.exe** без повышения прав. У этой бета-версии нет цифровой подписи. При запуске панель Windows остаётся на месте. Язык меняется в **Настройки → Общие → Язык**.
+Распакуйте ZIP в папку с правом записи и запустите **SmoothWin10.exe** без повышения прав. У этой бета-версии нет цифровой подписи. В новом профиле панель Windows остаётся на месте. Язык меняется в **Настройки → Общие → Язык**.
+
+### Новое в beta.10
+
+- **Пуск.** Перетащите значок из раздела «Все приложения» в нужную ячейку или на заголовок избранного. Соседние значки раздвинутся. Меняйте порядок тем же жестом. **Esc** отменяет перенос. Если выбрана группа, значок перейдёт в неё и останется в общем списке закреплённых.
+- **Трей.** Перетащите значок из сетки на блок с часами или обратно. Чтобы поменять порядок, отпустите значок над соседним. Стрелка принимает значки в обе стороны.
+- **Снимки экрана.** Если клавиша Win открывает «Пуск» Smooth, сочетание **Win+Shift+S** вызывает системные «Ножницы». Область снимка выбираете вы.
+- **Стекло.** Размытие начинается с первого кадра. Переход занимает до 96 мс по таймеру анимации. При открытии подменю эффект у соседних блоков сохраняется.
+
+### Новое в beta.9
+
+- Правая кнопка мыши открывает команды выбранного блока или индикатора. В меню приложения собраны списки переходов, окна и закрепление. **Alt+Tab** остаётся у Windows.
+- Нажмите правой кнопкой на часы и выберите **Изменить быстрые действия**. Доступно до 16 плиток из 26. Перетаскивайте плитки, удаляйте кнопкой «−», добавляйте кнопкой «+». Для замены нажмите на плитку. Шестерёнка в углу означает переход в параметры Windows.
+- В разделе **Оформление → Меню и настройки** выберите **Как у панели**, **Свой** или **Сплошной**. Плотность и размытие можно задать для всех меню вместе. На верхних значениях размытия Smooth усиливает тонировку, чтобы детали за стеклом меньше просвечивали.
+
+### Новое в beta.8
+
+- Нажмите значок сети, чтобы увидеть профили VPN Windows и сети Wi-Fi. Входом управляет Windows. В контекстном меню есть пункт **Быстрые настройки**.
+- Когда Smooth заменяет панель задач и включено автоскрытие, два прикреплённых слева и справа окна занимают экран до нижней границы.
+
+### Новое в beta.7
+
+При сворачивании и восстановлении окна по нажатию на значок Smooth передаёт Windows его координаты по запросу. Система рисует один переход, даже если панель ещё выезжает. При первом запуске приложение открывается как обычно. Привязку можно отключить в разделе **Настройки → Анимации → Приложения → Вылет приложений из панели**.
+
+### Новое в beta.5
+
+Трей распознаёт быстрый двойной клик, даже если Проводник отвечает медленно. Значки сохраняют свои места, пока вы удерживаете или перетаскиваете один из них. Ярлыки разных профилей открываются с исходными параметрами. Скрытый таймер может ждать окончания отсчёта без ежесекундных обновлений.
+
+### Запуск и восстановление
+
+В **Настройки → Общие → Windows** появились два независимых переключателя. В новом профиле оба выключены.
+
+- **Заменять панель задач при запуске** действует при запуске вручную и при входе в систему. Для предпросмотра используйте `--try`, для замены на один сеанс — `--replace`.
+- **Запускать вместе с Windows** добавляет эту копию в автозагрузку текущего пользователя. Перед переносом или удалением папки выключите эту опцию. Windows сама определяет время старта и может отключить запуск через диспетчер задач.
+
+Smooth скрывает основную панель Windows после первого кадра и проверки процесса восстановления. Если Проводник перезапустится, Smooth до 15 секунд проверяет готовность новой панели. Если замена не сработала, нажмите **Заменить**, когда Проводник будет готов. Если вы скрыли блок с приложениями или часами, щёлкните правой кнопкой по другому блоку для доступа к «Пуску» или функциям трея.
 
 ### Новое в beta.3
 
@@ -90,8 +159,7 @@ Close Smooth before moving or updating it. Keep the adjacent `.data` folder for 
 | Что сделать | Как |
 | --- | --- |
 | Собрать рабочие приложения в группу | В «Пуске» с пустым поиском нажмите **Ctrl+Shift+G**. Добавляйте приложения правой кнопкой. **Ctrl+G** открывает список групп, **Ctrl+Tab** переключает их, **F2** переименовывает выбранную. Доступно до 12 групп |
-| Найти окно по названию | Откройте «Пуск» или нажмите на часы, затем нажмите **F6** и начните вводить название. В разделе **Приложения** выберите живые миниатюры, значки или список. **Alt+Tab** остаётся у Windows |
-| Выбрать кнопки под уведомлениями | **Календарь и виджеты → Быстрые действия**. Выберите до восьми кнопок из 16 и расставьте их перетаскиванием |
+| Выбрать кнопки под уведомлениями | **Быстрые действия**. Выберите до 16 кнопок из 26 и расставьте их перетаскиванием |
 | Настроить второй экран | В настройках панели на этом экране включите **Отдельные виджеты на этом экране**. У левых блоков будет свой состав, порядок и ширина. Режим замены по-прежнему действует только на основном мониторе |
 | Проверить переход | На странице **Анимации** задайте кривые появления и скрытия блока и нажмите **Ctrl+Enter** |
 | Посмотреть нагрузку | **О программе → Замер за 15 секунд**. Внутренний замер показывает процесс панели, память, дескрипторы и время подготовки интерфейса. **F1** открывает справку по клавишам |
@@ -112,9 +180,9 @@ Close Smooth before moving or updating it. Keep the adjacent `.data` folder for 
 
 Нажмите на название трека слева, чтобы открыть плеер. Кнопки переключения, перемотка и выбор источника зависят от возможностей приложения. Чтобы оставить только таймер и баннеры, нажмите правой кнопкой на трек и выберите **Скрыть плеер на панели**. Вернуть плеер можно в разделе **Настройки → Панель → Плеер**.
 
-Чтобы закрепить значок, перетащите его из сетки на блок с часами. Если потянуть закреплённый значок обратно, сетка откроется сама. Отпустите значок над сеткой или стрелкой. Можно также нажать на значок средней кнопкой мыши или использовать кнопку в углу плитки. Порядок хранится в профиле Smooth. Кнопка **Windows** открывает системный трей с меню самих программ. Чтобы открывать его по умолчанию, выключите **Настройки → Панель → Собственный трей**.
+Чтобы закрепить значок, перетащите его из сетки на блок с часами. Если потянуть значок обратно, сетка откроется сама. Отпустите значок над сеткой или стрелкой. Можно также нажать на значок средней кнопкой мыши. Порядок хранится в профиле Smooth. Чтобы по умолчанию открывать системный список, выключите **Настройки → Панель → Собственный трей**.
 
-Нажатие на значок открывает приложение или список устройств Bluetooth. Правая кнопка вызывает меню приложения. Для разового двойного щелчка используйте **Ctrl + щелчок**. Чтобы сохранить такой способ для одного значка, нажмите **… → Всегда открывать двойным щелчком**. **Shift + правая кнопка по стрелке** открывает скрытые значки Windows.
+Нажатие на значок открывает приложение или список устройств Bluetooth. Правая кнопка вызывает меню приложения. Для разового двойного щелчка используйте **Ctrl + щелчок**. Чтобы сохранить такой способ для одного значка, нажмите **Ctrl + правая кнопка по значку → Всегда открывать двойным щелчком**. **Shift + правая кнопка по стрелке** открывает скрытые значки Windows.
 
 В режиме замены нажмите **Win**, чтобы открыть или закрыть «Пуск» Smooth. Для возврата к системному меню выключите **Настройки → Пуск и поиск → Открывать «Пуск» Smooth клавишей Win**. Сочетания Win+E, Win+Пробел и Alt+Tab остаются у Windows. В раздел **Все приложения** входят и ярлыки сайтов и справки из меню Windows. Число строк в настройках определяет, сколько рядов видно без прокрутки.
 
@@ -144,7 +212,7 @@ Close Smooth before moving or updating it. Keep the adjacent `.data` folder for 
 
 Если уведомление отсутствует и в Win+A, проверьте настройки отправителя. В приложениях с собственными всплывающими окнами, например в Telegram Desktop, выберите уведомления Windows, чтобы они попадали в список Smooth.
 
-Нажмите на динамик, чтобы открыть ползунок. Правая кнопка открывает микшер, Shift с колесом меняет уровень на 1%.
+Нажмите на динамик, чтобы открыть ползунок. В контекстном меню выберите **Микшер громкости**. Shift с колесом меняет уровень на 1%.
 
 При замене с автоскрытием развёрнутые окна получают место штатной панели на основном экране до её восстановления. Наведение и скрытие не меняют рабочую область.
 
@@ -154,7 +222,42 @@ Close Smooth before moving or updating it. Keep the adjacent `.data` folder for 
 
 ## Polski
 
-Rozpakuj ZIP do folderu z prawem zapisu i uruchom **SmoothWin10.exe** bez uprawnień administratora. Ta wersja beta nie ma podpisu cyfrowego. Pasek Windows pozostanie widoczny. Kliknij pasek prawym przyciskiem myszy i wybierz **Настройки → Общие → Язык → Polski**.
+Rozpakuj ZIP do folderu z prawem zapisu i uruchom **SmoothWin10.exe** bez uprawnień administratora. Ta wersja beta nie ma podpisu cyfrowego. W nowym profilu pasek Windows pozostanie widoczny. Kliknij pasek prawym przyciskiem myszy i wybierz **Настройки → Общие → Язык → Polski**.
+
+### Nowości w beta.10
+
+- **Start.** Przeciągnij ikonę z listy wszystkich aplikacji na wybrane miejsce lub nagłówek grupy. Pozostałe ikony się rozsuną. Przeciągaj przypięte ikony, aby zmienić ich kolejność. **Esc** anuluje przenoszenie. Ikona przeniesiona do grupy pozostaje też na liście wszystkich przypiętych aplikacji.
+- **Zasobnik.** Przeciągaj ikony między siatką a zegarem. Upuść ikonę na sąsiedniej, aby zmienić kolejność. Strzałka przyjmuje ikony w obu kierunkach.
+- **Zrzuty ekranu.** Jeśli klawisz Win otwiera menu Start w Smooth, skrót **Win+Shift+S** uruchamia systemowe narzędzie Wycinanie. Wybierz obszar w systemie Windows.
+- **Szkło.** Rozmycie zaczyna się od pierwszej klatki. Przejście trwa do 96 ms czasu animacji. Otwarcie podmenu zachowuje rozmycie pozostałych paneli.
+
+### Nowości w beta.9
+
+- Kliknij prawym przyciskiem myszy moduł lub wskaźnik, by zobaczyć jego polecenia. Menu aplikacji zawiera listy szybkiego dostępu i opcje okien oraz przypinania. **Alt+Tab** obsługuje Windows.
+- Kliknij zegar prawym przyciskiem myszy i wybierz **Edytuj szybkie akcje**. Wybierz do 16 z 26 akcji. Przeciągaj kafelki, usuwaj je przyciskiem − i dodawaj przyciskiem +. Kliknij kafelek, aby go zastąpić. Koło zębate oznacza przejście do ustawień systemu Windows.
+- W sekcji **Wygląd → Menu i ustawienia** dopasuj tło do paska, wybierz własne parametry lub użyj jednolitego tła. Przy mocnym rozmyciu Smooth zwiększa krycie, aby szczegóły w tle były mniej widoczne.
+
+### Nowości w beta.8
+
+- Kliknij ikonę sieci, aby wyświetlić profile VPN systemu Windows i sieci Wi-Fi. Logowanie obsługuje system Windows. Kliknij prawym przyciskiem i wybierz **Szybkie ustawienia**.
+- Gdy Smooth zastępuje pasek zadań i automatycznie się ukrywa, dwa okna przyciągnięte do lewej i prawej krawędzi sięgają do dołu ekranu.
+
+### Nowości w beta.7
+
+Gdy klikniesz ikonę, aby zminimalizować lub przywrócić okno, Smooth przekazuje systemowi Windows bieżące współrzędne ikony na żądanie. System wyświetla jedną animację, nawet jeśli pasek wciąż się wysuwa. Nowe aplikacje otwierają się w zwykły sposób. Funkcję można wyłączyć w sekcji **Ustawienia → Animacje → Aplikacje → Otwieranie z paska**.
+
+### Nowości w beta.5
+
+Zasobnik rozpoznaje szybkie podwójne kliknięcie nawet przy wolnej odpowiedzi Eksploratora. Ikony pozostają na swoich miejscach podczas przytrzymywania i przeciągania. Skróty do różnych profili zachowują oryginalne parametry. Gdy pasek jest ukryty, minutnik może czekać na alarm bez odświeżania co sekundę.
+
+### Uruchamianie i przywracanie
+
+W **Ustawienia → Ogólne → Windows** są dwa niezależne przełączniki. W nowym profilu oba są wyłączone.
+
+- **Zastępuj pasek zadań po uruchomieniu** działa przy ręcznym uruchomieniu i logowaniu. Użyj `--try`, aby uruchomić podgląd, lub `--replace`, aby zastąpić pasek na czas jednej sesji.
+- **Uruchamiaj razem z Windows** dodaje tę kopię do autostartu bieżącego użytkownika. Wyłącz opcję przed przeniesieniem lub usunięciem folderu. Windows ustala moment uruchomienia i może wyłączyć wpis w Menedżerze zadań.
+
+Smooth ukrywa główny pasek Windows po wyświetleniu pierwszej klatki i sprawdzeniu procesu odzyskiwania. Po restarcie Eksploratora czeka do 15 sekund na nowy pasek. Jeśli się nie uda, wybierz **Zastąp**, gdy Eksplorator będzie gotowy. Po ukryciu zegara lub aplikacji kliknij inny moduł prawym przyciskiem, aby otworzyć Start lub zasobnik.
 
 ### Nowości w beta.3
 
@@ -165,8 +268,7 @@ Podczas przewijania listy okien i siatki przypiętych aplikacji Smooth odśwież
 | Cel | Jak to zrobić |
 | --- | --- |
 | Utworzyć grupę aplikacji | W menu Start z pustym polem wyszukiwania naciśnij **Ctrl+Shift+G**. Dodawaj aplikacje prawym przyciskiem myszy. **Ctrl+G** otwiera listę grup, **Ctrl+Tab** przełącza grupy, a **F2** zmienia nazwę wybranej grupy. Możesz utworzyć do 12 grup |
-| Znaleźć okno według tytułu | Otwórz Start lub kliknij zegar, naciśnij **F6** i wpisz tytuł. W sekcji **Aplikacje** wybierz podgląd na żywo, ikony lub listę. **Alt+Tab** pozostaje w gestii systemu Windows |
-| Wybrać przyciski pod powiadomieniami | W sekcji **Kalendarz i widżety → Szybkie akcje** wybierz maksymalnie osiem spośród 16 akcji. Przeciągaj przyciski, aby zmienić ich kolejność |
+| Wybrać przyciski pod powiadomieniami | W sekcji **Szybkie akcje** wybierz maksymalnie 16 z 26 akcji. Przeciągaj przyciski, aby zmienić ich kolejność |
 | Ustawić drugi ekran | W ustawieniach paska na tym ekranie włącz **Osobne widżety na tym ekranie**. Lewa część paska ma własny zestaw, kolejność i szerokość widżetów. Zastąpienie paska systemowego dotyczy tylko ekranu głównego |
 | Sprawdzić przejście | W sekcji **Animacje** wybierz moduł, ustaw krzywe pojawiania się i ukrywania, po czym naciśnij **Ctrl+Enter** |
 | Sprawdzić obciążenie | **O programie → Pomiar przez 15 sekund** pokazuje obciążenie procesu paska, pamięć, uchwyty i czas przygotowania interfejsu. **F1** otwiera instrukcję skrótów |
@@ -187,9 +289,9 @@ Kliknij widżet prawym przyciskiem myszy, aby go ukryć. Przywrócisz go w sekcj
 
 Kliknij tytuł utworu po lewej stronie, aby otworzyć odtwarzacz. Przewijanie, zmiana utworów i wybór źródła zależą od aplikacji. Kliknij utwór prawym przyciskiem i wybierz **Ukryj odtwarzacz na pasku**. Minutnik i banery pozostaną dostępne. Włącz go ponownie w sekcji **Ustawienia → Pasek → Odtwarzacz**.
 
-Przeciągnij ikonę z siatki na obszar obok zegara, aby ją przypiąć. Gdy przeciągasz przypiętą ikonę, siatka otwiera się automatycznie. Upuść ikonę na siatce lub strzałce, aby ją ukryć. Można też kliknąć ikonę środkowym przyciskiem myszy lub użyć przycisku w rogu kafelka. Smooth zapisuje wybór we własnym profilu. Przycisk **Windows** otwiera zasobnik systemu z menu aplikacji. Aby używać go domyślnie, wyłącz **Ustawienia → Pasek → Własny zasobnik**.
+Przeciągnij ikonę z siatki na obszar obok zegara, aby ją przypiąć. Gdy przeciągasz przypiętą ikonę, siatka otwiera się automatycznie. Upuść ikonę na siatce lub strzałce, aby ją ukryć. Można też kliknąć ikonę środkowym przyciskiem myszy. Smooth zapisuje wybór we własnym profilu. Aby domyślnie używać systemowej listy, wyłącz **Ustawienia → Pasek → Własny zasobnik**.
 
-Kliknij ikonę w zasobniku, aby otworzyć aplikację lub listę urządzeń Bluetooth. Prawy przycisk otwiera menu programu. **Ctrl + kliknięcie** wykonuje dwuklik, a **… → Zawsze klikaj dwukrotnie** zapamiętuje ten wybór dla danej ikony. **Shift + prawy przycisk na strzałce** otwiera ukryte ikony systemu Windows.
+Kliknij ikonę w zasobniku, aby otworzyć aplikację lub listę urządzeń Bluetooth. Prawy przycisk otwiera menu programu. **Ctrl + kliknięcie** wykonuje dwuklik, a **Ctrl + prawy przycisk na ikonie → Zawsze klikaj dwukrotnie** zapamiętuje ten wybór dla danej ikony. **Shift + prawy przycisk na strzałce** otwiera ukryte ikony systemu Windows.
 
 Po zastąpieniu paska systemu naciśnij **Win**, aby otworzyć lub zamknąć menu Start w Smooth. Aby wrócić do menu Windows, wyłącz opcję **Ustawienia → Start i szukanie → Otwieraj menu Start Smooth klawiszem Win**. Skróty Win+E, Win+Spacja i Alt+Tab nadal obsługuje Windows. Lista zawiera również skróty do witryn i dokumentacji. Liczba wierszy określa, ile z nich widać bez przewijania.
 
@@ -219,7 +321,7 @@ Listę i banery można włączyć w sekcji **Ustawienia → Powiadomienia**. Za 
 
 Jeśli powiadomienia brakuje również w centrum akcji (Win+A), sprawdź ustawienia nadawcy. W aplikacjach z własnymi oknami powiadomień, takich jak Telegram Desktop, wybierz powiadomienia systemu Windows, aby widzieć je na liście w Smooth.
 
-Kliknij głośnik, aby otworzyć suwak. Prawy przycisk otwiera mikser, Shift z kółkiem zmienia głośność o 1%.
+Kliknij głośnik, aby otworzyć suwak. Z menu kontekstowego wybierz **Mikser głośności**. Shift z kółkiem zmienia głośność o 1%.
 
 Po zastąpieniu paska zadań automatyczne ukrywanie udostępnia jego miejsce zmaksymalizowanym oknom na głównym ekranie do chwili przywrócenia paska. Animacja nie zmienia obszaru roboczego.
 

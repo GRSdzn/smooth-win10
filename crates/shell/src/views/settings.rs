@@ -26,7 +26,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Motion => (g::SPEED, tr("Animations")),
         Page::Bar => (g::APPS, tr("Bar")),
         Page::Dock => (g::WINDOW, tr("Apps")),
-        Page::Home => (g::HOME, tr("Calendar and widgets")),
+        Page::Home => (g::HOME, tr("Quick actions")),
         Page::Search => (g::SEARCH, tr("Start and search")),
         Page::Alerts => (g::BELL, tr("Notifications")),
         Page::Keys => (g::KEYBOARD, tr("Keys and mouse")),
@@ -348,6 +348,9 @@ impl List<'_, '_, '_> {
 }
 
 macro_rules! picks {
+    ($cur:expr, $a:ident . $b:ident . $f:ident; $($label:expr => $val:expr),+ $(,)?) => {
+        &[$(($label, $cur == $val, Rc::new(|c: &mut Config| c.$a.$b.$f = $val) as Change)),+]
+    };
     ($cur:expr, $a:ident . $b:ident; $($label:expr => $val:expr),+ $(,)?) => {
         &[$(($label, $cur == $val, Rc::new(|c: &mut Config| c.$a.$b = $val) as Change)),+]
     };
@@ -433,12 +436,21 @@ fn measurement(l: &mut List) {
 
 fn quick_editor(l: &mut List) {
     use super::quick_actions::{columns, label, ROW};
-    use smooth_core::quick_actions::{Edit, MAX};
+    use smooth_core::quick_actions::{Edit, Tile, MAX};
     let st = l.ui.st;
     let actions = &st.cfg.home.quick_actions;
     let count = actions.items().len();
-    l.section(tr("Quick actions"));
-    l.note(tr("Drag to reorder. Select a button to move, replace or remove it."));
+    l.index(tr("Buttons below notifications"), "", true);
+    let mut heading = l.a.cut_top(42.);
+    if l.needed(heading) {
+        let c = l.ui.c;
+        let done = tr("Done");
+        let w = (l.ui.p.measure(done, 13., 600) + 22.).min(heading.w * 0.40);
+        l.ui.button(heading.cut_right(w).center(w, 30.), None, done, Kind::Normal, Act::Open(What::Home));
+        l.ui.right(&format!("{count} / {MAX}"), heading.cut_right(62.).inset(6., 0.), 12., 500, c.dim);
+        l.ui.text(tr("Buttons below notifications"), heading.inset(3., 0.), 13., 600, c.text);
+    }
+    l.note(tr("Drag to reorder. Use − to remove and + to add."));
     let cols = columns(l.a.w);
     let cells = (count + 1).min(MAX);
     let grid = l.a.cut_top(ROW * cells.div_ceil(cols) as f32);
@@ -463,15 +475,54 @@ fn quick_editor(l: &mut List) {
                 let edit = Act::Open(What::Menu(Menu::EditQuick(tile)));
                 let spot = super::quick::small(l.ui, r, glyph, name, None, edit.clone());
                 spot.alt = edit;
-                if tile.is_some() {
+                if let Some(t) = tile {
                     spot.detail = format!("{} / {}", index + 1, count);
                     if st.quick_drag.is_some_and(|(current, _)| Some(current) == tile) {
                         l.ui.p.stroke(r.inset(1., 1.), 9., 2., l.ui.c.accent);
+                    }
+                    {
+                        let corner = rect(r.right() - 24., r.y, 24., 24.);
+                        let ink = l.ui.c.text;
+                        l.ui.p.fill(corner.center(17., 17.), 8.5, l.ui.c.track);
+                        l.ui.p.fill(corner.center(8., 1.5), 0.75, ink);
+                        let hint = format!("{} · {name}", tr("Remove"));
+                        l.ui.spot(corner, &hint, 8., Act::EditQuick(Edit::Remove(t))).tip = Some(hint.clone());
                     }
                 }
             }
             grid.cut_top(8.);
         }
+    }
+    if count < MAX {
+        l.section(tr("Available actions"));
+        let cols = if l.a.w >= 410. { 2 } else { 1 };
+        let mut col = 0;
+        let mut row = l.a;
+        for tile in Tile::ALL.into_iter().filter(|t| !actions.items().contains(t)) {
+            let (glyph, name) = label(tile);
+            if col == 0 {
+                row = l.a.cut_top(42.);
+            }
+            if let Some(catalog) = &mut l.catalog {
+                catalog.add(row.y, &format!("{} · {name}", tr("Add action")), tr("Quick actions"), false);
+            }
+            let w = (row.w - 8. * (cols - 1) as f32) / cols as f32;
+            let r = rect(row.x + col as f32 * (w + 8.), row.y + 2., w, 38.);
+            col = (col + 1) % cols;
+            if !l.needed(r) {
+                continue;
+            }
+            let c = l.ui.c;
+            l.ui.p.fill(r, 9., c.card);
+            let mut line = r.inset(10., 0.);
+            l.ui.p.icon(glyph, line.cut_left(18.), 14., c.text);
+            l.ui.p.icon(g::ADD, line.cut_right(15.), 12., c.dim);
+            l.ui.text(name, line.inset(8., 0.), 12.5, 400, c.text);
+            let hint = format!("{} · {name}", tr("Add action"));
+            l.ui.spot(r, &hint, 9., Act::EditQuick(Edit::Place(None, tile))).tip = Some(hint.clone());
+        }
+    } else {
+        l.note(tr("All slots are used. Select a button to replace it."));
     }
     if !actions.is_default() {
         l.button(tr("Default quick actions"), tr("Restore the original eight buttons."), tr("Restore"), Act::EditQuick(Edit::Reset));
@@ -485,8 +536,37 @@ fn rows(l: &mut List, p: Page) {
     match p {
         Page::Find => {}
         Page::General => {
+            l.section("Windows");
+            let caption = if replacing { tr("Restore") } else { tr("Replace") };
+            l.button(crate::replacement::title(), tr("Main display only, until you quit Smooth"), caption, Act::Win10Swap);
+            if cfg.bar.edge == Edge::Bottom || cfg.general.replace_on_launch {
+                l.toggle(tr("Replace the taskbar on launch"), tr("Also applies at sign-in. Use --try for preview."), cfg.general.replace_on_launch, |c| c.general.replace_on_launch ^= true);
+            } else {
+                l.row(tr("Replace the taskbar on launch"), tr("Place Smooth at the bottom to replace the taskbar."), 0.0);
+            }
+            let start = tr("Start with Windows");
+            match st.login {
+                crate::login::Status::Other => {
+                    l.row(start, tr("This startup entry belongs to another copy."), 0.0);
+                }
+                crate::login::Status::Unavailable => {
+                    l.row(start, tr("Startup unavailable. Check access and the path to Smooth."), 0.0);
+                }
+                status => {
+                    let sub = if status == crate::login::Status::Disabled {
+                        tr("Disabled by Windows. Enable it in Task Manager → Startup.")
+                    } else if cfg.general.replace_on_launch && cfg.bar.edge == Edge::Bottom {
+                        tr("At sign-in, replace the main taskbar.")
+                    } else {
+                        tr("At sign-in, show Smooth alongside Windows.")
+                    };
+                    l.switch(start, sub, status.registered(), Act::Autostart(!status.registered()));
+                }
+            }
+            l.note(tr("Restore Windows with Ctrl+Alt+F9. Quit with Ctrl+Alt+F10."));
+            l.section(tr("General"));
             l.pick(tr("Language"), "", picks!(cfg.general.language, general.language; tr("Automatic") => Lang::Auto, "Русский" => Lang::Ru, "English" => Lang::En, "Polski" => Lang::Pl));
-            l.field(tr("What to call you"), "", Field::Name, st.user.split(' ').next().unwrap_or(""));
+
             l.pick(tr("Size"), "", picks!(cfg.general.size, general.size; tr("Small") => Size::Small, tr("Normal") => Size::Normal, tr("Large") => Size::Large, tr("Larger") => Size::Larger));
             l.pick(tr("Clock"), "", picks!(cfg.general.clock, general.clock; tr("Automatic") => Clock::Auto, tr("24 h") => Clock::H24, tr("12 h") => Clock::H12));
             l.pick(
@@ -520,16 +600,6 @@ fn rows(l: &mut List, p: Page) {
                     })),
                 );
             }
-            l.section("Windows");
-            let caption = if replacing { tr("Restore") } else { tr("Replace") };
-            l.button(crate::replacement::title(), tr("Main display only, until you quit Smooth"), caption, Act::Win10Swap);
-            l.button(tr("Keys and mouse"), "F1", tr("Configure"), Act::Open(What::Settings(Page::Keys)));
-            l.note(tr("After enabling taskbar replacement"));
-            l.row(tr("Toggle Windows taskbar"), "Ctrl + Alt + F9", 0.0);
-            l.row(tr("Quit"), "Ctrl + Alt + F10", 0.0);
-            l.note(tr("Win shortcuts, Alt+Tab and volume keys stay with Windows."));
-            l.section(tr("Bar"));
-            l.button(tr("Bar style"), tr("Edge gap"), tr("Edit layout"), Act::Open(What::Settings(Page::Bar)));
             l.toggle(tr("Step aside for games"), tr("Hides everything and lets go of the keyboard while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
         }
         Page::Profiles => styles::rows(l),
@@ -547,6 +617,20 @@ fn rows(l: &mut List, p: Page) {
             accent(l);
             if cfg.look.glass != Glass::Solid && st.look.transparency && !st.strong_contrast() {
                 glass_levels(l);
+            }
+            if st.look.transparency && !st.strong_contrast() {
+                let mode = cfg.bar.menu_glass.mode;
+                l.section(tr("Menus and settings"));
+                l.pick(
+                    tr("Menu background"),
+                    "",
+                    picks!(mode, bar.menu_glass.mode;
+                    tr("Match bar") => MenuMode::Follow, tr("Custom") => MenuMode::Custom, tr("Solid") => MenuMode::Solid),
+                );
+                if mode == MenuMode::Custom {
+                    theme_slider(l, tr("Menu density"), Slide::MenuDensity);
+                    theme_slider(l, tr("Menu blur"), Slide::MenuBlur);
+                }
             }
             theme_slider(l, tr("Colour mix"), Slide::Tone);
             l.toggle(tr("Outline"), "", cfg.look.outline, |c| c.look.outline ^= true);
@@ -589,6 +673,7 @@ fn rows(l: &mut List, p: Page) {
                     cfg.bar.magnify = b.magnify;
                     cfg.bar.hover_zoom = b.hover_zoom;
                     cfg.bar.animate_launch = b.animate_launch;
+                    cfg.bar.window_flight = b.window_flight;
                 })),
             );
             if !cfg.look.animations {
@@ -604,6 +689,7 @@ fn rows(l: &mut List, p: Page) {
             l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
             l.pick(tr("Speed"), "", picks!(cfg.look.speed, look.speed; tr("Relaxed") => MotionSpeed::Relaxed, tr("Standard") => MotionSpeed::Normal, tr("Snappy") => MotionSpeed::Snappy));
             l.section(tr("Apps"));
+            l.toggle(tr("Open from the dock"), tr("Use the dock icon for Windows minimize and restore"), cfg.bar.window_flight, |c| c.bar.window_flight ^= true);
             l.pick(
                 tr("Hover lift"),
                 "",
@@ -635,7 +721,6 @@ fn rows(l: &mut List, p: Page) {
             if player && cfg.look.animations && st.look.animations {
                 l.toggle(tr("Audio visualizer"), tr("Analyse playback locally while the music widget is visible"), cfg.bar.visualizer, |c| c.bar.visualizer ^= true);
             }
-            l.button(tr("Bar animations"), "", tr("Configure"), Act::Open(What::Settings(Page::Motion)));
             l.section(tr("Position"));
             if cfg.bar.fit_taskbar && cfg.bar.float_on_desktop && cfg.bar.hide == Hide::Never {
                 l.pick(tr("Gap above and below"), "", picks!(cfg.bar.window_gap, bar.window_gap; "Windows"=>0,"4"=>4,"6"=>6,"8"=>8,"12"=>12));
@@ -661,22 +746,22 @@ fn rows(l: &mut List, p: Page) {
                 l.switch(island_name(item), subtitle, on, Act::Set(Rc::new(move |cfg| cfg.bar.show_module(item, !on))));
             }
             l.note(tr("One of Apps or Clock stays available for opening settings."));
-            l.section(tr("Status indicators"));
+            if cfg.bar.module_enabled(Island::Status) {
+                l.section(tr("Status indicators"));
 
-            l.toggle(tr("Show the date next to the clock"), "", cfg.bar.show_date, |c| c.bar.show_date ^= true);
-            l.toggle(tr("Input language"), tr("Click to switch. Hidden on narrow screens."), cfg.bar.show_language, |c| c.bar.show_language ^= true);
-            l.pick(
-                tr("Battery percentage"),
-                "",
-                picks!(cfg.bar.battery_text, bar.battery_text; tr("Inside") => BatteryText::Inside, tr("Beside") => BatteryText::Beside, tr("Hidden") => BatteryText::Hidden),
-            );
-            l.toggle(tr("Show volume as a percentage"), "", cfg.bar.show_volume, |c| c.bar.show_volume ^= true);
-            l.toggle(tr("Custom tray"), tr("Drag icons between the tray and the bar."), cfg.bar.custom_tray, |c| c.bar.custom_tray ^= true);
-            if cfg.bar.custom_tray {
-                l.note(tr("Shift + right-click the arrow for the Windows tray. Pins only change in Smooth."));
+                l.toggle(tr("Show the date next to the clock"), "", cfg.bar.show_date, |c| c.bar.show_date ^= true);
+                l.toggle(tr("Input language"), tr("Click to switch. Hidden on narrow screens."), cfg.bar.show_language, |c| c.bar.show_language ^= true);
+                l.pick(
+                    tr("Battery percentage"),
+                    "",
+                    picks!(cfg.bar.battery_text, bar.battery_text; tr("Inside") => BatteryText::Inside, tr("Beside") => BatteryText::Beside, tr("Hidden") => BatteryText::Hidden),
+                );
+                l.toggle(tr("Show volume as a percentage"), "", cfg.bar.show_volume, |c| c.bar.show_volume ^= true);
+                l.toggle(tr("Custom tray"), tr("Drag icons between the tray and the bar."), cfg.bar.custom_tray, |c| c.bar.custom_tray ^= true);
+                if cfg.bar.custom_tray {
+                    l.note(tr("Shift + right-click the arrow for the Windows tray. Pins only change in Smooth."));
+                }
             }
-            l.pick(tr("Volume step"), "", picks!(cfg.bar.volume_step, bar.volume_step; "1%" => 1, "2%" => 2, "5%" => 5));
-            l.note(tr("Wheel over the speaker. Shift for 1%. Middle-click to mute."));
             l.section(tr("Widget details"));
             if st.bar_order(l.ui.ctx.monitor).contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
@@ -684,7 +769,6 @@ fn rows(l: &mut List, p: Page) {
                 l.button(tr("Drive on the bar"), &drive, tr("Choose"), Act::Open(What::Widget(Island::Disk)));
             }
             l.pick(tr("Refresh interval"), "", picks!(cfg.bar.stats_seconds, bar.stats_seconds; tr("1 s") => 1, tr("2 s") => 2, tr("5 s") => 5));
-            l.note(tr("Memory, CPU, disk and network refresh only when visible. An open details panel refreshes every second."));
         }
         Page::Dock => {
             if let Some(q) = l.row(tr("App icon size"), "", 250.0) {
@@ -709,13 +793,15 @@ fn rows(l: &mut List, p: Page) {
             l.button(tr("Mouse actions"), middle_label(cfg.bar.middle_action()), tr("Configure"), Act::Open(What::Settings(Page::Keys)));
             l.toggle(tr("Jump Lists"), tr("Right-click an app for recent items and shortcuts."), cfg.bar.jump_lists, |c| c.bar.jump_lists ^= true);
             l.toggle(tr("Window previews"), tr("Point to an app to see its windows."), cfg.bar.previews, |c| c.bar.previews ^= true);
-            l.pick(
-                tr("Preview content"),
-                tr("Icons and lists hide window contents. Titles remain visible."),
-                picks!(cfg.bar.window_preview, bar.window_preview;
+            if cfg.bar.previews {
+                l.pick(
+                    tr("Preview content"),
+                    tr("Icons and lists hide window contents. Titles remain visible."),
+                    picks!(cfg.bar.window_preview, bar.window_preview;
                     tr("Live view") => WindowPreview::Live, tr("Icons") => WindowPreview::Icons, tr("List") => WindowPreview::List),
-            );
-            l.toggle(tr("Playback in previews"), tr("Show controls under a player’s windows."), cfg.home.preview_controls(), |c| c.home.preview_media = Some(!c.home.preview_controls()));
+                );
+                l.toggle(tr("Playback in previews"), tr("Show controls under a player’s windows."), cfg.home.preview_controls(), |c| c.home.preview_media = Some(!c.home.preview_controls()));
+            }
             l.toggle(tr("Show names while pointing"), if cfg.bar.previews { tr("Window previews take priority over app names.") } else { "" }, cfg.bar.labels, |c| c.bar.labels ^= true);
             if cfg.bar.previews || cfg.bar.labels {
                 l.pick(tr("Hover delay"), "", picks!(cfg.bar.preview_ms, bar.preview_ms; tr("0.2 s") => 200, tr("0.45 s") => 450, tr("0.8 s") => 800));
@@ -731,7 +817,6 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Media controls"), tr("Show the player in the calendar."), cfg.home.media, |c| c.home.toggle_calendar_media());
             l.toggle(tr("Timer and focus"), "", cfg.home.timer, |c| c.home.timer ^= true);
             l.toggle(tr("To do"), "", cfg.home.todo, |c| c.home.todo ^= true);
-            l.button(tr("Notifications"), tr("Windows messages and banners"), tr("Configure"), Act::Open(What::Settings(Page::Alerts)));
             l.toggle(tr("Calendar"), "", cfg.home.calendar, |c| c.home.calendar ^= true);
             if cfg.home.timer {
                 l.section(tr("Focus"));
@@ -745,7 +830,6 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Try the other keyboard layout"), tr("Find apps typed with Russian or English keys."), cfg.search.layout_lookup, |c| c.search.layout_lookup ^= true);
             l.toggle(tr("Show all apps"), tr("Pinned apps and search stay available"), cfg.search.all_apps, |c| c.search.all_apps ^= true);
             if cfg.search.all_apps {
-                l.note(tr("Ctrl+L opens the app index. Choose a letter to move to its first app."));
                 l.pick(tr("Rows of apps"), tr("Fewer rows on smaller screens"), picks!(cfg.search.rows, search.rows; "2" => 2, "3" => 3, "4" => 4));
             }
             if let Some(q) = l.row(tr("Grid preview"), st.selected_group().map_or("", |g| g.name.as_str()), 152.0) {
@@ -766,8 +850,9 @@ fn rows(l: &mut List, p: Page) {
                 }
             }
             l.toggle(tr("Show account name"), "", cfg.search.show_name, |c| c.search.show_name ^= true);
-            l.note(tr("Use Ctrl + arrows to move a pin. Ctrl + F selects the search field."));
-            l.note(tr("Ctrl+G opens pinned groups. Ctrl+Tab switches groups. F2 renames the current group."));
+            if cfg.search.show_name {
+                l.field(tr("What to call you"), "", Field::Name, st.user.split(' ').next().unwrap_or(""));
+            }
             l.section(tr("Search"));
             l.toggle(tr("Web results"), tr("Show links, web shortcuts and search suggestions"), cfg.search.web, |c| c.search.web ^= true);
             if cfg.search.web {
@@ -777,7 +862,6 @@ fn rows(l: &mut List, p: Page) {
                     picks!(cfg.search.engine, search.engine; "Google" => Engine::Google, "DuckDuckGo" => Engine::DuckDuckGo, "Bing" => Engine::Bing, "Brave" => Engine::Brave),
                 );
             }
-            l.section(tr("Good to know"));
             l.note(if cfg.search.web {
                 tr("Type a sum to calculate it, “timer 10” to start a timer, “yt”, “gh”, “wiki” or “maps” and a few words to search there.")
             } else {
@@ -800,7 +884,9 @@ fn rows(l: &mut List, p: Page) {
                         l.button(tr("Windows is not sharing notifications"), "", tr("Allow access"), Act::NotificationAccess);
                     }
                 }
-                l.note(tr("Missing a message in Win+A? Enable Windows notifications in the app that sends it."));
+                if st.note_status != NoteStatus::Ready {
+                    l.note(tr("Missing a message in Win+A? Enable Windows notifications in the app that sends it."));
+                }
                 let banners = cfg.alerts.in_pill && cfg.bar.module_enabled(Island::Pill);
                 l.switch(
                     tr("Banners in Smooth"),
@@ -858,10 +944,10 @@ fn rows(l: &mut List, p: Page) {
                 .collect::<Vec<_>>();
             l.pick(tr("Middle-click on an app"), tr("Only on the bar. Close and preview apply to running apps."), &choices);
             l.toggle(tr("Wheel over the speaker"), tr("Hold Shift for 1% steps. Middle-click to mute."), cfg.bar.wheel_volume, |c| c.bar.wheel_volume ^= true);
+            l.pick(tr("Volume step"), "", picks!(cfg.bar.volume_step, bar.volume_step; "1%" => 1, "2%" => 2, "5%" => 5));
             l.toggle(tr("Number pinned apps"), tr("Ctrl+1 to Ctrl+9 opens a pin in the selected Start group."), cfg.search.numbered_pins, |c| c.search.numbered_pins ^= true);
             l.section(tr("In Smooth"));
             l.shortcut(tr("Keys and mouse"), "F1");
-            l.shortcut(tr("Switch windows"), "F6");
             l.shortcut(tr("Next or previous control"), "Tab / Shift+Tab");
             l.shortcut(tr("Context menu"), "Shift+F10");
             l.shortcut(tr("Back or close"), "Esc");
@@ -879,11 +965,6 @@ fn rows(l: &mut List, p: Page) {
             l.shortcut(tr("Previous section"), "Ctrl+Shift+Tab");
             l.shortcut(tr("Try an animation"), "Ctrl+Enter");
             l.shortcut(tr("Undo or redo a style change"), "Ctrl+Z / Ctrl+Y");
-            l.section(tr("Switch windows"));
-            l.shortcut(tr("Find a window"), "Ctrl+F");
-            l.shortcut(tr("Previous page"), "PgUp");
-            l.shortcut(tr("Next page"), "PgDn");
-            l.shortcut(tr("Open a numbered window"), "Ctrl+1 … 9");
             l.section(tr("After enabling taskbar replacement"));
             l.shortcut(tr("Toggle Windows taskbar"), "Ctrl+Alt+F9");
             l.shortcut(tr("Quit"), "Ctrl+Alt+F10");
@@ -1141,7 +1222,7 @@ fn background(l: &mut List) {
     let st = l.ui.st;
     let current = st.cfg.look.glass;
     l.pick(
-        tr("Background"),
+        tr("Bar background"),
         "",
         picks!(current, look.glass;
         tr("Blur") => Glass::Live, tr("Glass") => Glass::Clear, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
@@ -1150,7 +1231,7 @@ fn background(l: &mut List) {
         _ if st.strong_contrast() => tr("High contrast is on"),
         Glass::Solid => tr("Opaque surfaces for better contrast."),
         _ if !st.look.transparency => tr("Enable transparency in Windows for translucent surfaces."),
-        Glass::Live => tr("Soft blur inside bar groups only. Menus stay opaque."),
+        Glass::Live => tr("Blur stays inside the blocks. The gaps remain clear."),
         Glass::Clear => tr("See the background through each group."),
         Glass::Wallpaper if st.wallpaper.is_none() => tr("No wallpaper found. Using glass."),
         Glass::Wallpaper => tr("Blur the wallpaper inside each group."),

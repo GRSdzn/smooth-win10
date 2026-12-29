@@ -11,7 +11,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const STRENGTH: u8 = 145;
 pub fn strength(percent: u8) -> u8 {
-    ((u16::from(percent.min(100)) * 255 + 50) / 100) as u8
+    // The Windows 10 accent policy has a fixed kernel. At the top end
+    // remove the last sharp contribution without stacking more windows.
+    let p = f32::from(percent.min(100));
+    if p <= 57. {
+        return (p * 2.55).round() as u8;
+    }
+    let x = (p - 57.) / 43.;
+    // Keep at least one alpha step per percentage point.
+    STRENGTH + (p as u8 - 57) + (67. * (1. - (1. - x).powi(4))).round() as u8
 }
 pub type Region = (i32, i32, i32, i32, i32);
 
@@ -91,6 +99,35 @@ impl Window {
     }
 }
 
+// Allocate only when a new clipped region appears. During the short reveal
+// all frames reuse these buffers and change only the layered-window alpha.
+struct Reveal {
+    start: Instant,
+    duration: Duration,
+    boxes: Vec<Region>,
+    from: Vec<u8>,
+    target: Vec<u8>,
+    levels: Vec<u8>,
+    next: Instant,
+}
+
+impl Reveal {
+    fn sample(&mut self, now: Instant, period: Duration) -> Option<Instant> {
+        let elapsed = now.saturating_duration_since(self.start);
+        if elapsed >= self.duration {
+            self.levels.copy_from_slice(&self.target);
+            return None;
+        }
+        let t = elapsed.as_secs_f32() / self.duration.as_secs_f32();
+        let k = 1. - (1. - t).powi(2);
+        for ((out, &a), &b) in self.levels.iter_mut().zip(&self.from).zip(&self.target) {
+            *out = (a as f32 + (b as f32 - a as f32) * k).round() as u8;
+        }
+        self.next = (now + period).min(self.start + self.duration);
+        Some(self.next)
+    }
+}
+
 #[derive(Default)]
 pub struct Frost {
     // Some Windows 10 builds blur a window's entire bounding rectangle
@@ -98,43 +135,64 @@ pub struct Frost {
     windows: Vec<Window>,
     boxes: Vec<Region>,
     alpha: Vec<u8>,
-    pending: Option<(Instant, Vec<Region>, Vec<u8>)>,
+    pending: Option<Reveal>,
     unavailable: bool,
 }
 
 impl Frost {
-    // Never reveal a stationary patch under a moving island.
-    // Keep the regions that do not move, then make one DWM update at rest.
-    pub fn update(&mut self, above: isize, origin: (i32, i32), boxes: &[Region], alpha: &[u8], delay: Duration) {
+    // Start with the panel, not after its entire popover spring. Stable
+    // siblings keep their opacity when opening or dismissing a submenu.
+    pub fn update(&mut self, above: isize, origin: (i32, i32), boxes: &[Region], alpha: &[u8], motion: Duration) {
         debug_assert_eq!(boxes.len(), alpha.len());
-        if self.unavailable {
+        if self.unavailable || !motion.is_zero() && self.pending.as_ref().is_some_and(|p| p.boxes == boxes && p.target == alpha) {
             return;
         }
-        if !delay.is_zero() && self.pending.as_ref().is_some_and(|(_, next, levels)| next == boxes && levels == alpha) {
+        let duration = motion.min(Duration::from_millis(96));
+        if duration.is_zero() || boxes.is_empty() || boxes == self.boxes {
+            self.frame(above, origin, boxes, alpha);
             return;
         }
-        self.pending = None;
-        if boxes == self.boxes && self.alpha == alpha {
+        let mut fade = false;
+        let from: Vec<_> = boxes
+            .iter()
+            .zip(alpha)
+            .map(|(b, &level)| {
+                if let Some(i) = self.boxes.iter().position(|old| old == b) {
+                    let current = self.alpha[i];
+                    fade |= current != level;
+                    current
+                } else {
+                    fade = true;
+                    level.div_ceil(8)
+                }
+            })
+            .collect();
+        if !fade {
+            self.frame(above, origin, boxes, alpha);
             return;
         }
-        if !delay.is_zero() && boxes.iter().any(|b| !self.boxes.contains(b)) {
-            let (stable, levels): (Vec<_>, Vec<_>) = boxes.iter().copied().zip(alpha.iter().copied()).filter(|(b, _)| self.boxes.contains(b)).unzip();
-            self.frame(above, origin, &stable, &levels);
-            self.pending = Some((Instant::now() + delay, boxes.to_vec(), alpha.to_vec()));
-            return;
+        let start = Instant::now();
+        self.frame(above, origin, boxes, &from);
+        if !self.unavailable {
+            self.pending = Some(Reveal { start, duration, boxes: boxes.to_vec(), from, target: alpha.to_vec(), levels: vec![0; alpha.len()], next: start });
         }
-        self.frame(above, origin, boxes, alpha);
     }
 
-    pub fn tick(&mut self, above: isize, origin: (i32, i32), now: Instant) -> Option<Instant> {
-        let when = self.pending.as_ref()?.0;
-        if when > now {
-            return Some(when);
+    pub fn tick(&mut self, above: isize, origin: (i32, i32), now: Instant, period: Duration) -> Option<Instant> {
+        let due = self.pending.as_ref()?.next;
+        if now < due {
+            return Some(due);
         }
-        if let Some((_, boxes, levels)) = self.pending.take() {
-            self.frame(above, origin, &boxes, &levels);
+        let mut reveal = self.pending.take()?;
+        let next = reveal.sample(now, period);
+        self.frame(above, origin, &reveal.boxes, &reveal.levels);
+        if self.unavailable {
+            return None;
         }
-        None
+        if next.is_some() {
+            self.pending = Some(reveal);
+        }
+        next
     }
 
     pub fn disable(&mut self) {
@@ -156,7 +214,7 @@ impl Frost {
             return;
         }
         // In layout tests retain geometry without creating native blur windows.
-        if crate::win10::checking() {
+        if (cfg!(test) && above == 0) || crate::win10::checking() {
             self.boxes.clear();
             self.boxes.extend_from_slice(boxes);
             self.alpha.clear();
@@ -224,10 +282,59 @@ mod tests {
         assert_eq!(strength(57), STRENGTH);
         assert_eq!(strength(0), 0);
         assert_eq!(strength(100), 255);
+        assert!(strength(90) >= 245);
         assert_eq!(strength(255), 255);
         for p in 1..=100 {
             assert!(strength(p) > strength(p - 1));
         }
+    }
+
+    #[test]
+    fn closing_a_menu_cancels_its_pending_blur_without_affecting_the_bar() {
+        let mut bar = Frost::default();
+        let mut menu = Frost::default();
+        let bottom = (40, 1000, 340, 1070, 10);
+        let popup = (40, 440, 380, 980, 16);
+        let nested = (390, 600, 580, 820, 12);
+        let later = Duration::from_secs(5);
+        bar.update(0, (0, 0), &[bottom], &[strength(91)], later);
+        menu.update(0, (0, 0), &[popup, nested], &[100, 100], later);
+        assert_eq!(menu.boxes, [popup, nested]);
+        assert_eq!(menu.alpha, [13, 13]);
+        menu.update(0, (0, 0), &[popup], &[148], later);
+        assert_eq!(menu.pending.as_ref().unwrap().boxes, [popup]);
+        assert_eq!(menu.pending.as_ref().unwrap().target, [148]);
+        menu.update(0, (0, 0), &[], &[], Duration::ZERO);
+        assert!(menu.pending.is_none());
+        assert_eq!(bar.pending.as_ref().unwrap().boxes, [bottom]);
+        assert!(menu.windows.is_empty() && bar.windows.is_empty());
+        bar.disable();
+        assert!(bar.pending.is_none());
+    }
+
+    #[test]
+    fn glass_starts_on_first_frame_and_reaches_full_strength_without_idle_ticks() {
+        let mut fx = Frost::default();
+        let period = Duration::from_millis(16);
+        let popup = (40, 440, 380, 980, 16);
+        let nested = (390, 600, 580, 820, 12);
+        fx.update(0, (0, 0), &[popup], &[151], Duration::ZERO);
+        fx.update(0, (0, 0), &[popup, nested], &[151, 248], Duration::from_millis(240));
+        let start = fx.pending.as_ref().unwrap().start;
+        let mut last = fx.alpha[1];
+        assert!((1..80).contains(&last));
+        for n in 1..=6 {
+            let at = start + n * period;
+            fx.update(0, (0, 0), &[popup, nested], &[151, 248], Duration::from_millis(240));
+            let next = fx.tick(0, (0, 0), at, period);
+            assert_eq!(next.is_some(), n < 6);
+            assert_eq!(fx.alpha[0], 151);
+            assert!(last < fx.alpha[1]);
+            last = fx.alpha[1];
+        }
+        assert_eq!(last, 248);
+        assert!(fx.tick(0, (0, 0), start + period * 10, period).is_none());
+        assert!(fx.windows.is_empty());
     }
 
     #[test]

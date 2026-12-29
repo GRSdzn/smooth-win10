@@ -2,12 +2,15 @@
 //! Release just that strip for a replacement session, never on a pointer event.
 //! Recovery uses the current primary taskbar geometry, never coordinates from disk.
 use super::{bottom_bar, Flag, Ticket};
-use smooth_platform::util;
+use smooth_platform::{util, wins};
 use std::path::PathBuf;
 use windows::core::BOOL;
+use windows::core::{s, w};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 fn marker() -> PathBuf {
@@ -56,10 +59,145 @@ fn matches_frame(frame: RECT, work: RECT) -> bool {
     frame.top.abs_diff(work.top) <= 2 && frame.bottom.abs_diff(work.bottom) <= 2 && frame.left.abs_diff(work.left) <= 2 && frame.right.abs_diff(work.right) <= 2
 }
 
+// Windows can keep using Explorer's last reservation for Win+Left/Right even
+// when GetMonitorInfo already advertises the full work area. Never infer Snap
+// from size alone: an ordinary window can happen to occupy the same rectangle.
+type Arranged = unsafe extern "system" fn(HWND) -> BOOL;
+
+fn arranged(h: HWND) -> bool {
+    static API: std::sync::OnceLock<Option<Arranged>> = std::sync::OnceLock::new();
+    let api = API.get_or_init(|| unsafe {
+        // IsWindowArranged isn't exported on every Windows 10 build.
+        let module = GetModuleHandleW(w!("user32.dll")).ok()?;
+        let f = GetProcAddress(module, s!("IsWindowArranged"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, Arranged>(f))
+    });
+    api.is_some_and(|f| unsafe { f(h).as_bool() })
+}
+
+fn sizing() -> bool {
+    let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    unsafe { GetGUIThreadInfo(0, &mut info).is_err() || info.flags.contains(GUI_INMOVESIZE) || GetAsyncKeyState(VK_LBUTTON.0.into()) < 0 }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Pane {
+    h: HWND,
+    pid: u32,
+    frame: RECT,
+    outer: RECT,
+}
+
+fn pane(h: HWND) -> Option<Pane> {
+    unsafe {
+        if !arranged(h)
+            || !IsWindowVisible(h).as_bool()
+            || IsIconic(h).as_bool()
+            || IsZoomed(h).as_bool()
+            || !WINDOW_STYLE(GetWindowLongW(h, GWL_STYLE) as u32).contains(WS_THICKFRAME)
+            || WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32).contains(WS_EX_TOOLWINDOW)
+            || GetWindow(h, GW_OWNER).is_ok()
+        {
+            return None;
+        }
+        let mut cloaked = 0u32;
+        DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&raw mut cloaked).cast(), size_of::<u32>() as u32).ok()?;
+        if cloaked != 0 {
+            return None;
+        }
+        let mut frame = RECT::default();
+        let mut outer = RECT::default();
+        DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut frame).cast(), size_of::<RECT>() as u32).ok()?;
+        GetWindowRect(h, &mut outer).ok()?;
+        let pid = wins::pid(h);
+        (pid != 0).then_some(Pane { h, pid, frame, outer })
+    }
+}
+
+fn side(frame: RECT, change: Change) -> Option<usize> {
+    let r = change.from;
+    if frame.left >= frame.right || frame.top.abs_diff(r.top) > 2 || (frame.bottom.abs_diff(r.bottom) > 2 && frame.bottom.abs_diff(change.to.bottom) > 2) {
+        return None;
+    }
+    if frame.left.abs_diff(r.left) <= 2 && frame.right < r.right - 2 {
+        Some(0)
+    } else if frame.right.abs_diff(r.right) <= 2 && frame.left > r.left + 2 {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn paired(left: RECT, right: RECT, change: Change) -> bool {
+    side(left, change) == Some(0) && side(right, change) == Some(1) && left.right.abs_diff(right.left) <= 4 && [left, right].iter().any(|r| r.bottom.abs_diff(change.to.bottom) > 2)
+}
+
+#[derive(Default)]
+struct Pair([Option<Pane>; 2]);
+
+impl Pair {
+    fn consider(&mut self, h: HWND, change: Change) {
+        if self.0.iter().all(Option::is_some) {
+            return;
+        }
+        if let Some(p) = pane(h) {
+            if let Some(i) = side(p.frame, change) {
+                // Enumeration is in z-order. Only consider the top pane on each side.
+                self.0[i].get_or_insert(p);
+            }
+        }
+    }
+
+    fn fit(self, change: Change) {
+        let [Some(a), Some(b)] = self.0 else { return };
+        if !paired(a.frame, b.frame, change) || sizing() || pane(a.h) != Some(a) || pane(b.h) != Some(b) {
+            return;
+        }
+        for p in [a, b] {
+            if p.frame.bottom.abs_diff(change.to.bottom) > 2 {
+                resize(p.h, p.outer, change.to.bottom - p.frame.bottom);
+            }
+        }
+    }
+}
+
+fn resize(h: HWND, outer: RECT, dy: i32) {
+    let height = outer.bottom - outer.top + dy;
+    if height > 0 && outer.right > outer.left {
+        unsafe {
+            let _ = SetWindowPos(h, None, 0, 0, outer.right - outer.left, height, SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    }
+}
+
+// For a new pair after the switch, reuse the existing window list. No
+// continuous enumeration, work-area writes or resizing during a Snap drag.
+pub(super) fn check_pair(ticket: Ticket, windows: impl Iterator<Item = isize>) {
+    let h = util::hwnd(ticket.bar);
+    let Some((m, bar)) = geometry(h) else { return };
+    let Some(back) = bounds(m.rcMonitor, m.rcWork, bar, false) else { return };
+    if unsafe { IsWindowVisible(h).as_bool() } {
+        return;
+    }
+    let change = Change { from: back.to, to: back.from };
+    let mut pair = Pair::default();
+    for hwnd in windows {
+        pair.consider(util::hwnd(hwnd), change);
+    }
+    pair.fit(change);
+}
+
+struct Fitting {
+    change: Change,
+    pair: Pair,
+}
+
 // An existing maximized window need not re-query the monitor on its own.
 // Preserve its invisible resize borders, focus, z-order and restored bounds.
 unsafe extern "system" fn fit(h: HWND, param: LPARAM) -> BOOL {
-    let change = &*(param.0 as *const Change);
+    let fitting = &mut *(param.0 as *mut Fitting);
+    let change = fitting.change;
+    fitting.pair.consider(h, change);
     if !IsZoomed(h).as_bool() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
         return true.into();
     }
@@ -74,10 +212,7 @@ unsafe extern "system" fn fit(h: HWND, param: LPARAM) -> BOOL {
         && GetWindowRect(h, &mut outer).is_ok()
         && IsZoomed(h).as_bool()
     {
-        let height = outer.bottom - outer.top + (change.to.bottom - frame.bottom);
-        if height > 0 {
-            let _ = SetWindowPos(h, None, 0, 0, outer.right - outer.left, height, SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        }
+        resize(h, outer, change.to.bottom - frame.bottom);
     }
     true.into()
 }
@@ -97,25 +232,28 @@ fn apply(ticket: Ticket, change: Change) -> bool {
         if SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&raw mut rect).cast()), Default::default()).is_err() || !geometry(h).is_some_and(|(m, _)| m.rcWork == change.to) {
             return false;
         }
-        let _ = EnumWindows(Some(fit), LPARAM(&raw const change as isize));
+        let mut fitting = Fitting { change, pair: Pair::default() };
+        if EnumWindows(Some(fit), LPARAM(&raw mut fitting as isize)).is_ok() {
+            fitting.pair.fit(change);
+        }
     }
     true
 }
 
-pub(super) fn expand(ticket: Ticket, expanded: &Flag) {
+// A different appbar's reservation is a valid no-op. A failed operation
+// on Explorer's own bottom strip must be reported to the session.
+pub(super) fn expand(ticket: Ticket, expanded: &Flag) -> bool {
     let h = util::hwnd(ticket.bar);
-    let Some((m, bar)) = geometry(h) else { return };
-    let Some(change) = bounds(m.rcMonitor, m.rcWork, bar, true) else { return };
+    let Some((m, bar)) = geometry(h) else { return false };
+    let Some(change) = bounds(m.rcMonitor, m.rcWork, bar, true) else { return true };
     if unsafe { IsWindowVisible(h).as_bool() } || Ticket::read(false) != Some(ticket) || !ticket.matches() {
-        return;
+        return false;
     }
     if read() != Some(ticket) && (exists() || smooth_core::store::write_atomic(&marker(), ticket.identity().as_bytes()).is_err()) {
-        return;
+        return false;
     }
     // Arm before SPI_SETWORKAREA, including a crash before verification.
-    if expanded.arm() {
-        apply(ticket, change);
-    }
+    expanded.arm() && apply(ticket, change)
 }
 
 pub(super) fn owns_edge(ticket: Ticket) -> bool {
@@ -179,6 +317,56 @@ mod tests {
             assert!(bounds(SCREEN, RECT { bottom: 1500, ..WORK }, BAR, release).is_none());
             assert!(bounds(SCREEN, WORK, RECT { right: 40, ..SCREEN }, release).is_none());
         }
+    }
+
+    #[test]
+    fn split_screen_keeps_the_divider_and_skips_a_correct_pair() {
+        let work = RECT { bottom: 1540, ..SCREEN };
+        let open = bounds(SCREEN, work, BAR, true).unwrap();
+        let close = bounds(SCREEN, SCREEN, BAR, false).unwrap();
+        for split in [860, 1280, 1700] {
+            let left = RECT { right: split, ..work };
+            let right = RECT { left: split, ..work };
+            let full_left = RECT { right: split, ..SCREEN };
+            let full_right = RECT { left: split, ..SCREEN };
+            assert!(paired(left, right, open));
+            assert!(paired(full_left, right, open));
+            assert!(paired(left, full_right, open));
+            assert!(!paired(full_left, full_right, open));
+            assert!(paired(full_left, full_right, close));
+            assert!(!paired(left, right, close));
+        }
+    }
+
+    #[test]
+    fn split_screen_respects_other_edges_and_dpi_rounding() {
+        let change = bounds(SCREEN, WORK, BAR, true).unwrap();
+        let left = RECT { right: 1329, top: 34, bottom: 1541, ..WORK };
+        let right = RECT { left: 1330, right: 2559, ..WORK };
+        assert!(paired(left, right, change));
+        assert!(!paired(RECT { left: 0, ..left }, right, change));
+        assert!(!paired(RECT { top: 0, ..left }, right, change));
+    }
+
+    #[test]
+    fn split_screen_rejects_corners_separate_displays_and_missing_neighbours() {
+        let change = bounds(SCREEN, WORK, BAR, true).unwrap();
+        let left = RECT { right: 1280, ..WORK };
+        let right = RECT { left: 1280, ..WORK };
+        for other in [
+            SCREEN,
+            WORK,
+            left,
+            RECT { top: 800, ..right },
+            RECT { bottom: 800, ..right },
+            RECT { left: 1300, ..right },
+            RECT { left: 1260, ..right },
+            RECT { bottom: 1520, ..right },
+            RECT { left: 2560, right: 3840, ..right },
+        ] {
+            assert!(!paired(left, other, change));
+        }
+        assert!(!paired(right, left, change));
     }
 
     #[test]

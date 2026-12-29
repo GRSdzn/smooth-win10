@@ -21,13 +21,23 @@ pub enum Tile {
     Calendar,
     Mute,
     Display,
-    Switcher,
+    Vpn,
+    Airplane,
+    Hotspot,
+    Nearby,
+    Location,
+    FocusAssist,
+    Tablet,
+    Project,
+    Accessibility,
+    Manager,
+    ActionCentre,
 }
 
-pub const MAX: usize = 8;
-const DEFAULTS: [Tile; MAX] = [Tile::Wifi, Tile::Bluetooth, Tile::Saver, Tile::Controls, Tile::Night, Tile::Screenshot, Tile::Cast, Tile::Windows];
+pub const MAX: usize = 16;
+const DEFAULTS: [Tile; 8] = [Tile::Wifi, Tile::Bluetooth, Tile::Saver, Tile::Controls, Tile::Night, Tile::Screenshot, Tile::Cast, Tile::Windows];
 impl Tile {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 26] = [
         Self::Wifi,
         Self::Bluetooth,
         Self::Saver,
@@ -43,7 +53,17 @@ impl Tile {
         Self::Calendar,
         Self::Mute,
         Self::Display,
-        Self::Switcher,
+        Self::Vpn,
+        Self::Airplane,
+        Self::Hotspot,
+        Self::Nearby,
+        Self::Location,
+        Self::FocusAssist,
+        Self::Tablet,
+        Self::Project,
+        Self::Accessibility,
+        Self::Manager,
+        Self::ActionCentre,
     ];
 }
 
@@ -155,15 +175,30 @@ mod tests {
     #[test]
     fn future_names_and_duplicates_preserve_the_other_choices() {
         let cfg = Config::parse("[home]\nquick_actions = ['quiet','quiet','future-key','mute','wifi','power','saver','sound','controls','cast','night']\nmedia = false");
-        assert_eq!(cfg.home.quick_actions.items(), &[Tile::Quiet, Tile::Mute, Tile::Wifi, Tile::Power, Tile::Saver, Tile::Sound, Tile::Controls, Tile::Cast]);
+        assert_eq!(cfg.home.quick_actions.items(), &[Tile::Quiet, Tile::Mute, Tile::Wifi, Tile::Power, Tile::Saver, Tile::Sound, Tile::Controls, Tile::Cast, Tile::Night]);
         assert!(!cfg.home.media);
+        assert_eq!(Config::parse(&toml::to_string(&cfg).unwrap()).home.quick_actions, cfg.home.quick_actions);
+    }
+
+    #[test]
+    fn old_switcher_is_skipped_without_losing_neighbours_and_the_full_grid_roundtrips() {
+        let mut cfg = Config::parse("[home]\nquick_actions = ['wifi','switcher','vpn','project']");
+        let a = &mut cfg.home.quick_actions;
+        assert_eq!(a.items(), &[Tile::Wifi, Tile::Vpn, Tile::Project]);
+        for tile in Tile::ALL {
+            a.apply(Edit::Place(None, tile));
+        }
+        assert_eq!(a.items().len(), MAX);
+        assert!(!a.apply(Edit::Place(None, Tile::Manager)));
+        assert!(a.apply(Edit::Move(Tile::Wifi, MAX - 1)));
+        assert_eq!(a.index(Tile::Wifi), Some(MAX - 1));
         assert_eq!(Config::parse(&toml::to_string(&cfg).unwrap()).home.quick_actions, cfg.home.quick_actions);
     }
 
     #[test]
     fn every_move_is_reversible_and_never_opens_a_command() {
         for (from, item) in DEFAULTS.into_iter().enumerate() {
-            for to in 0..MAX {
+            for to in 0..DEFAULTS.len() {
                 let mut actions = QuickActions::default();
                 assert_eq!(actions.apply(Edit::Move(item, to)), from != to);
                 assert_eq!(actions.index(item), Some(to));
@@ -176,9 +211,7 @@ mod tests {
     #[test]
     fn stale_menu_items_cannot_replace_the_neighbour_or_overflow_the_grid() {
         let mut a = QuickActions::default();
-        for edit in
-            [Edit::Place(None, Tile::Mute), Edit::Place(Some(Tile::Cast), Tile::Wifi), Edit::Move(Tile::Cast, usize::MAX), Edit::Remove(Tile::Sound), Edit::Place(Some(Tile::Power), Tile::Calendar)]
-        {
+        for edit in [Edit::Place(Some(Tile::Cast), Tile::Wifi), Edit::Move(Tile::Cast, usize::MAX), Edit::Remove(Tile::Sound), Edit::Place(Some(Tile::Power), Tile::Calendar)] {
             assert!(!a.apply(edit));
             assert!(a.is_default());
         }

@@ -4,7 +4,7 @@ use crate::state::*;
 use crate::ui::*;
 use smooth_core::i18n::tr;
 use smooth_core::quick_actions::Tile;
-use smooth_core::Rect;
+use smooth_core::{rect, Rect};
 use std::rc::Rc;
 
 pub(super) fn label(tile: Tile) -> (char, &'static str) {
@@ -12,19 +12,29 @@ pub(super) fn label(tile: Tile) -> (char, &'static str) {
         Tile::Wifi => (g::WIFI[4], "Wi-Fi"),
         Tile::Bluetooth => (g::BLUETOOTH, "Bluetooth"),
         Tile::Saver => (g::LEAF, tr("Saver")),
-        Tile::Controls => (g::MIXER, tr("Controls")),
+        Tile::Controls => (g::MIXER, tr("Quick settings")),
         Tile::Night => (g::NIGHT, tr("Night light")),
         Tile::Screenshot => (g::PICTURE, tr("Screenshot")),
         Tile::Cast => (g::CAST, tr("Cast")),
-        Tile::Windows => (g::WINDOW, "Windows"),
-        Tile::Quiet => (g::MOON, tr("Do not disturb")),
+        Tile::Windows => (g::WINDOW, tr("Windows settings")),
+        Tile::Quiet => (g::MOON, tr("Mute Smooth")),
         Tile::Sound => (g::HEADPHONES, tr("Sound")),
         Tile::Power => (g::BATTERY[7], tr("Power")),
         Tile::Networks => (g::GLOBE, tr("Networks")),
         Tile::Calendar => (g::CALENDAR, tr("Calendar")),
         Tile::Mute => (g::MUTE, tr("Mute")),
         Tile::Display => (g::SCREEN, tr("Display")),
-        Tile::Switcher => (g::APPS, tr("Switch windows")),
+        Tile::Vpn => (g::SHIELD, "VPN"),
+        Tile::Airplane => ('\u{E709}', tr("Airplane mode")),
+        Tile::Hotspot => ('\u{E88A}', tr("Mobile hotspot")),
+        Tile::Nearby => (g::LINK, tr("Nearby sharing")),
+        Tile::Location => (g::PLACE, tr("Location")),
+        Tile::FocusAssist => (g::FOCUS, tr("Focus assist")),
+        Tile::Tablet => ('\u{E70A}', tr("Tablet mode")),
+        Tile::Project => (g::SCREEN, tr("Project")),
+        Tile::Accessibility => (g::ACCESS, tr("Accessibility")),
+        Tile::Manager => (g::SPEED, tr("Task Manager")),
+        Tile::ActionCentre => (g::BELL, tr("Windows Action Center")),
     }
 }
 
@@ -57,7 +67,7 @@ pub(super) fn live(st: &State, tile: Tile) -> (char, &'static str, Option<bool>,
         Tile::Controls => open(Quick::Main),
         Tile::Night => settings("ms-settings:nightlight"),
         Tile::Screenshot => settings("ms-screenclip:"),
-        Tile::Cast => settings("ms-settings-connectabledevices:devicediscovery"),
+        Tile::Cast => Act::Projection(true),
         Tile::Windows => settings("ms-settings:"),
         Tile::Quiet => {
             on = Some(st.cfg.alerts.do_not_disturb);
@@ -80,7 +90,17 @@ pub(super) fn live(st: &State, tile: Tile) -> (char, &'static str, Option<bool>,
             Act::Mute
         }
         Tile::Display => settings("ms-settings:display"),
-        Tile::Switcher => Act::Open(What::Switcher),
+        Tile::Vpn => settings("ms-settings:network-vpn"),
+        Tile::Airplane => settings("ms-settings:network-airplanemode"),
+        Tile::Hotspot => settings("ms-settings:network-mobilehotspot"),
+        Tile::Nearby => settings("ms-settings:crossdevice"),
+        Tile::Location => settings("ms-settings:privacy-location"),
+        Tile::FocusAssist => settings("ms-settings:quiethours"),
+        Tile::Tablet => settings("ms-settings:tabletmode"),
+        Tile::Project => Act::Projection(false),
+        Tile::Accessibility => settings("ms-settings:easeofaccess-display"),
+        Tile::Manager => settings("taskmgr.exe"),
+        Tile::ActionCentre => Act::OpenActionCentre,
     };
     (icon, name, on, action)
 }
@@ -96,7 +116,11 @@ pub(super) fn columns(width: f32) -> usize {
 }
 pub(super) const ROW: f32 = 70.0;
 fn rows(st: &State, limit: f32, cols: usize) -> usize {
-    let room = if limit >= 490. {
+    let room = if limit >= 660. {
+        4
+    } else if limit >= 575. {
+        3
+    } else if limit >= 490. {
         2
     } else if limit >= 380. {
         1
@@ -118,11 +142,20 @@ pub(super) fn draw(ui: &mut Ui, area: &mut Rect, limit: f32) -> Option<usize> {
     for row in items.chunks(cols).take(shown / cols) {
         for (&tile, r) in row.iter().zip(area.cut_top(62.).columns(cols, 8.)) {
             let (glyph, name, on, act) = live(st, tile);
-            let spot = super::quick::small(ui, r, glyph, name, on, act);
+            let link = matches!(&act, Act::Url(url) if url.starts_with("ms-settings:"));
+            let caption = if tile == Tile::ActionCentre { tr("Action Center") } else { name };
+            let spot = super::quick::small(ui, r, glyph, caption, on, act);
             spot.alt = Act::Open(What::Menu(Menu::EditQuick(Some(tile))));
-            if tile == Tile::Quiet {
+            if tile == Tile::ActionCentre {
+                spot.tip = Some(format!("{name} · Win+A"));
+                spot.detail = name.into();
+            } else if tile == Tile::Quiet {
                 spot.tip = Some(tr("Silence banners in Smooth").into());
                 spot.detail = tr("Silence banners in Smooth").into();
+            } else if link {
+                spot.tip = Some(format!("{} · {}", name, tr("Windows settings")));
+                spot.detail = tr("Windows settings").into();
+                ui.p.icon(g::SETTINGS, rect(r.right() - 20., r.y + 4., 16., 16.), 10., ui.c.dim);
             }
         }
         area.cut_top(8.);

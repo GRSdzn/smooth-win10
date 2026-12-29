@@ -70,8 +70,10 @@ visual_style! {
         hover_lift:u8, icon_effect:IconEffect, animate_launch:bool, motion:ModuleMotion,
         module_motion:BTreeMap<Island,ModuleMotion>, edge_indicator:bool, edge_depth:u8,
         edge_dwell_ms:Option<u16>, leave_delay_ms:u16, blur:u8, module_glass:BTreeMap<Island,ModuleGlass>,
+        #[serde(default)] menu_glass:MenuGlass,
         #[serde(default="Bar::default_radius")] corner_radius:u8,
-        #[serde(default="Bar::default_zoom")] hover_zoom:u8
+        #[serde(default="Bar::default_zoom")] hover_zoom:u8,
+        #[serde(default="Bar::default_window_flight")] window_flight:bool
     }
 }
 
@@ -198,9 +200,10 @@ mod tests {
     fn earlier_styles_keep_their_shape_and_do_not_inherit_the_active_one() {
         let c = Config::default();
         let data = toml::to_string(&Style::capture(&c)).unwrap();
-        let data = data.lines().filter(|l| !l.starts_with("corner_radius") && !l.starts_with("hover_zoom")).collect::<Vec<_>>().join("\n");
+        let data = data.lines().filter(|l| !l.starts_with("corner_radius") && !l.starts_with("hover_zoom") && !l.starts_with("window_flight")).collect::<Vec<_>>().join("\n");
         let prior: Style = toml::from_str(&data).unwrap();
         assert_eq!((prior.corner_radius, prior.hover_zoom), (10, 16));
+        assert!(prior.window_flight);
         assert!(prior.matches(&c));
     }
     #[test]

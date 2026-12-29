@@ -1,6 +1,6 @@
 //! A uniform tint for each surface. The desktop between surfaces remains untouched.
 use smooth_core::color::{rgb, Color, Palette};
-use smooth_core::config::{Glass, Look, Skin, Theme};
+use smooth_core::config::{Glass, Island, Look, MenuMode, Skin, Theme};
 
 /// No wallpaper tint until the user asks for colour.
 pub const MONO: &str = "#ededed";
@@ -31,9 +31,13 @@ pub fn glass(p: Palette, look: &Look, bar: bool) -> Palette {
     with_density(p, look, bar, look.tint)
 }
 
-pub fn with_density(mut p: Palette, look: &Look, bar: bool, density: f32) -> Palette {
+pub fn with_density(p: Palette, look: &Look, bar: bool, density: f32) -> Palette {
+    paint(p, look, if bar { look.glass } else { Glass::Solid }, density, 57)
+}
+
+pub fn paint(mut p: Palette, look: &Look, glass: Glass, density: f32, blur: u8) -> Palette {
     let tone = f32::from(look.tone.min(100)) / 100.0;
-    let base = if p.dark && bar && look.glass == Glass::Live {
+    let base = if p.dark && glass == Glass::Live {
         rgb(0x363636)
     } else if p.dark {
         rgb(0x242424)
@@ -41,9 +45,9 @@ pub fn with_density(mut p: Palette, look: &Look, bar: bool, density: f32) -> Pal
         rgb(0xf6f6f6)
     };
     let tint = base.mix(p.accent, tone * if p.dark { 0.20 } else { 0.26 });
-    let opacity = if !bar || look.glass == Glass::Solid {
+    let opacity = if glass == Glass::Solid {
         1.0
-    } else if look.glass == Glass::Live {
+    } else if glass == Glass::Live {
         if p.dark {
             0.53 + 0.18 * density
         } else {
@@ -56,6 +60,15 @@ pub fn with_density(mut p: Palette, look: &Look, bar: bool, density: f32) -> Pal
         } else {
             0.55 + 0.44 * density
         }
+    };
+    // Win10's accent policy exposes no radius. Above the default level
+    // fade fine detail into the same flat tint, without screen captures or
+    // stacking an extra compositor window per block.
+    let opacity = if glass == Glass::Live {
+        let t = ((f32::from(blur) - 57.) / 43.).clamp(0., 1.);
+        opacity + (1. - opacity) * 0.84 * t * t * (3. - 2. * t)
+    } else {
+        opacity
     };
     p.solid = tint;
     p.tint = (tint.alpha(opacity), tint.alpha(opacity));
@@ -124,14 +137,39 @@ pub fn content(st: &crate::state::State, normal: Palette) -> Palette {
     }
 }
 
-/// All carriers share the same opaque ink/paper pair under high contrast.
-/// Setting tint to the same value also rules out blending a stale adaptive colour.
-pub fn surface(st: &crate::state::State, bar: bool, density: f32, matched: Option<u32>) -> Palette {
-    if st.strong_contrast() {
-        st.pal
-    } else {
-        tint(with_density(st.pal, &st.cfg.look, bar, density), matched)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Finish {
+    pub glass: Glass,
+    pub density: f32,
+    pub blur: u8,
+}
+
+/// A menu inherits shared bar settings. Individual overrides never leak from
+/// the clicked module into the next panel.
+pub fn finish(st: &crate::state::State, module: Option<Island>) -> Finish {
+    let c = &st.cfg;
+    let b = &c.bar;
+    let menu = b.menu_glass;
+    let solid = Finish { glass: Glass::Solid, density: 1., blur: 0 };
+    if st.strong_contrast() || !st.look.transparency {
+        return solid;
     }
+    let (glass, density, blur) = match module {
+        Some(i) => (c.look.glass, b.tint_for(i, c.look.tint), b.blur_for(i)),
+        None => match menu.mode {
+            MenuMode::Follow => (c.look.glass, c.look.tint, b.blur),
+            MenuMode::Solid => return solid,
+            MenuMode::Custom => (Glass::Live, 0.3 + 0.0065 * f32::from(menu.density.min(100)), menu.blur),
+        },
+    };
+    Finish { glass, density, blur: if glass == Glass::Live { blur.min(100) } else { 0 } }
+}
+
+pub fn surface(st: &crate::state::State, f: Finish, matched: Option<u32>) -> Palette {
+    if st.strong_contrast() {
+        return st.pal;
+    }
+    tint(paint(st.pal, &st.cfg.look, f.glass, f.density, f.blur), matched)
 }
 
 #[cfg(test)]
@@ -177,13 +215,55 @@ mod tests {
                     }
                 }
                 assert!(st.pal.accent.contrast(st.pal.on_accent) >= 4.5);
-                assert_eq!(surface(&st, true, 0., Some(0xff00ff)), surface(&st, false, 1., None));
+                assert_eq!(surface(&st, finish(&st, Some(Island::Cpu)), Some(0xff00ff)), surface(&st, finish(&st, None), None));
                 st.cfg.general.strong_contrast = false;
                 assert_eq!(st.cfg, cfg);
                 assert_eq!(content(&st, base), base);
             }
         }
     }
+    #[test]
+    fn high_blur_loses_background_detail_without_changing_text() {
+        for dark in [true, false] {
+            let p = Palette::new(dark, Color::WHITE, 0.3);
+            let look = Look::default();
+            let at = |v| paint(p, &look, Glass::Live, 0.3, v);
+            let base = at(57);
+            assert!(at(91).tint.0.a > 0.86);
+            assert_eq!(base.text, at(91).text);
+            assert_eq!(at(0).tint, base.tint);
+            for b in 58..=100 {
+                assert!(at(b).tint.0.a > at(b - 1).tint.0.a);
+            }
+            assert_eq!(paint(p, &look, Glass::Clear, 0.3, 100).tint, paint(p, &look, Glass::Clear, 0.3, 0).tint);
+        }
+    }
+
+    #[test]
+    fn menu_modes_share_global_values_preserve_overrides_and_obey_windows() {
+        use smooth_core::config::ModuleGlass;
+        let mut st = crate::state::State::new(Default::default(), smooth_platform::util::SystemLook::preview(true));
+        st.look.transparency = true;
+        st.cfg.look.glass = Glass::Live;
+        st.cfg.bar.blur = 91;
+        st.cfg.bar.module_glass.insert(Island::Apps, ModuleGlass { density: None, blur: Some(5) });
+        assert_eq!(finish(&st, None), finish(&st, Some(Island::Status)));
+        assert_eq!(finish(&st, None).blur, 91);
+        assert_eq!(finish(&st, Some(Island::Apps)).blur, 5);
+        st.cfg.bar.menu_glass.mode = MenuMode::Solid;
+        assert_eq!(finish(&st, None).blur, 0);
+        st.cfg.look.glass = Glass::Solid;
+        st.cfg.bar.menu_glass.mode = MenuMode::Custom;
+        st.cfg.bar.menu_glass.blur = 68;
+        assert_eq!(finish(&st, None).blur, 68);
+        assert_eq!(finish(&st, Some(Island::Apps)).blur, 0);
+        st.cfg.general.strong_contrast = true;
+        assert_eq!(finish(&st, None).glass, Glass::Solid);
+        st.cfg.general.strong_contrast = false;
+        st.look.transparency = false;
+        assert_eq!(finish(&st, None).glass, Glass::Solid);
+    }
+
     #[test]
     fn neutral_default_and_flat_surfaces() {
         for dark in [true, false] {

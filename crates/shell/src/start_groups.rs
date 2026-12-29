@@ -44,7 +44,71 @@ fn assign(bar: &mut Bar, inherited: Option<Vec<String>>, id: &str, target: Optio
     bar.assign_group(id, target);
 }
 
+/// One validated edit for a whole drop, including membership and ordering.
+/// The taskbar's inherited pins are materialized only for an accepted drop.
+fn insert_pin(bar: &mut Bar, mut all: Vec<String>, group: Option<&str>, id: &str, to: usize) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    if let Some(name) = group {
+        let Some(g) = bar.start_group(name) else { return false };
+        if to > g.pins.len() || g.pins.iter().any(|k| k == id) {
+            return false;
+        }
+        bar.start_pins = Some(all);
+        bar.assign_group(id, Some(name));
+        if let Some(g) = bar.start_groups.iter_mut().find(|g| g.name == name) {
+            start::reorder(&mut g.pins, id, to);
+        }
+    } else {
+        if to > all.len() || all.iter().any(|k| k == id) {
+            return false;
+        }
+        all.insert(to, id.to_owned());
+        bar.start_pins = Some(all);
+    }
+    true
+}
+
+#[test]
+fn catalogue_drop_respects_group_and_inherited_order_without_duplicates() {
+    let mut bar = smooth_core::config::Config::default().bar;
+    let inherited = vec!["a".to_owned(), "c".to_owned()];
+    assert!(!insert_pin(&mut bar, inherited.clone(), Some("missing"), "b", 0));
+    assert!(!insert_pin(&mut bar, inherited.clone(), None, "b", 3));
+    assert!(bar.start_pins.is_none());
+    assert!(insert_pin(&mut bar, inherited, None, "b", 1));
+    let all = bar.start_pins.clone().unwrap();
+    assert_eq!(all, ["a", "b", "c"]);
+    assert!(!insert_pin(&mut bar, all.clone(), None, "b", 1));
+    bar.name_group(None, "Apps").unwrap();
+    bar.name_group(None, "Tools").unwrap();
+    assert!(insert_pin(&mut bar, all.clone(), Some("Apps"), "a", 0));
+    assert!(insert_pin(&mut bar, all.clone(), Some("Tools"), "b", 0));
+    assert!(insert_pin(&mut bar, all.clone(), Some("Tools"), "a", 0));
+    assert!(bar.start_group("Apps").unwrap().pins.is_empty());
+    assert_eq!(bar.start_pins.as_ref(), Some(&all));
+    assert!(insert_pin(&mut bar, all, Some("Tools"), "d", 1));
+    assert_eq!(bar.start_group("Tools").unwrap().pins, ["a", "d", "b"]);
+    assert_eq!(bar.start_pins.unwrap(), ["a", "b", "c", "d"]);
+}
+
 impl App {
+    pub(crate) fn drop_start_pin(&mut self, id: &str, to: usize) {
+        if self.st.group_editor.is_some() || start::searching(&self.st) {
+            return;
+        }
+        if start::visible_pins(&self.st).iter().any(|k| k == id) {
+            self.reorder_pins(id, to);
+        } else if self.st.cfg.search.all_apps && self.st.app(id).is_some() {
+            let group = self.st.selected_group().map(|g| g.name.clone());
+            let all = start::pinned(&self.st).to_vec();
+            self.set(|c| {
+                insert_pin(&mut c.bar, all, group.as_deref(), id, to);
+            });
+        }
+    }
+
     pub(crate) fn reorder_pins(&mut self, id: &str, to: usize) -> bool {
         let mut next = start::visible_pins(&self.st).to_vec();
         if self.st.group_editor.is_some() || !start::reorder(&mut next, id, to) {

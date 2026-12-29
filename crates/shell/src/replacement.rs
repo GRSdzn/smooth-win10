@@ -1,4 +1,4 @@
-//! Optional, session-only replacement of the primary bottom taskbar.
+//! Reversible per-session replacement of the primary bottom taskbar.
 //! Explorer keeps its tray and auto-hide preferences. Optional extra space belongs to this session.
 mod area;
 use smooth_core::i18n::tr;
@@ -155,6 +155,8 @@ struct Recovery {
     ticket: Ticket,
     hidden: Flag,
     expanded: Flag,
+    ready: Flag,
+    retired: Flag,
 }
 
 impl Recovery {
@@ -164,7 +166,9 @@ impl Recovery {
         let key = format!(r"Local\SmoothWin10-Recovery-{}-{}", ticket.explorer, ticket.bar);
         let hidden = Flag::acquire(&key, create)?;
         let expanded = Flag::acquire(&format!("{key}-{}-area", ticket.owner), create)?;
-        Ok(Self { ticket, hidden, expanded })
+        let ready = Flag::acquire(&format!("{key}-{}-ready", ticket.owner), create)?;
+        let retired = Flag::acquire(&format!("{key}-{}-retired", ticket.owner), create)?;
+        Ok(Self { ticket, hidden, expanded, ready, retired })
     }
 
     fn attach(owner: u32) -> Option<Self> {
@@ -231,7 +235,9 @@ fn show_again(h: HWND, still_ours: impl Fn() -> bool) -> bool {
         if !still_ours() {
             return true;
         }
-        let _ = ShowWindowAsync(h, SW_SHOWNA);
+        if !ShowWindowAsync(h, SW_SHOWNA).as_bool() {
+            return !still_ours();
+        }
         for _ in 0..30 {
             std::thread::sleep(Duration::from_millis(20));
             if !still_ours() || IsWindowVisible(h).as_bool() {
@@ -240,6 +246,10 @@ fn show_again(h: HWND, still_ours: impl Fn() -> bool) -> bool {
         }
         false
     }
+}
+
+pub fn has_records() -> bool {
+    marker(false).exists() || area::exists()
 }
 
 pub fn restore() -> bool {
@@ -270,13 +280,20 @@ pub fn watch(pid: u32, host: isize, probe: bool) -> bool {
         let same = util::process_path(pid).zip(util::process_path(process::id())).is_some_and(|(a, b)| a.eq_ignore_ascii_case(&b));
         let mut host_pid = 0;
         GetWindowThreadProcessId(util::hwnd(host), Some(&mut host_pid));
-        if !same || (!probe && host_pid != pid) || fs::write(ready(pid), process::id().to_string()).is_err() {
+        let acknowledge = || match &live {
+            Some(r) => host_pid == pid && !r.retired.armed() && r.ready.arm(),
+            None => fs::write(ready(pid), process::id().to_string()).is_ok(),
+        };
+        if !same || !acknowledge() {
             let _ = CloseHandle(parent);
             return false;
         }
         let mut hangs = 0;
         loop {
-            let status = WaitForSingleObject(parent, 1500);
+            let status = match &live {
+                Some(r) => WaitForMultipleObjects(&[parent, r.retired.0], false, 1500),
+                None => WaitForSingleObject(parent, 1500),
+            };
             if status != WAIT_TIMEOUT {
                 break;
             }
@@ -290,11 +307,14 @@ pub fn watch(pid: u32, host: isize, probe: bool) -> bool {
         }
         let _ = CloseHandle(parent);
     }
-    let _ = fs::remove_file(ready(pid));
+    if probe {
+        let _ = fs::remove_file(ready(pid));
+    }
     if !probe && !live.as_ref().is_some_and(|r| r.hidden.armed() || r.expanded.armed()) {
         return true;
     }
-    let restored = recover(Some(pid), probe, live.as_ref());
+    // Only the independent watcher retries. Never stall the UI on a busy shell.
+    let restored = retry_restore(|| recover(Some(pid), probe, live.as_ref()), std::thread::sleep);
     // ABM_REMOVE can wait on Explorer. Schedule the show request first.
     if hung && restored {
         let mut host_pid = 0;
@@ -306,11 +326,25 @@ pub fn watch(pid: u32, host: isize, probe: bool) -> bool {
     restored
 }
 
+fn retry_restore(mut attempt: impl FnMut() -> bool, mut wait: impl FnMut(Duration)) -> bool {
+    for delay in [0, 100, 300, 900] {
+        if delay != 0 {
+            wait(Duration::from_millis(delay));
+        }
+        if attempt() {
+            return true;
+        }
+    }
+    false
+}
+
 fn launch_watch(host: isize, probe: bool) -> Result<Child> {
     let owner = process::id();
     fs::create_dir_all(util::data_dir()).map_err(|_| err(tr("Could not create the recovery folder.")))?;
     let path = ready(owner);
-    let _ = fs::remove_file(&path);
+    if probe {
+        let _ = fs::remove_file(&path);
+    }
     let spawn = || -> std::io::Result<Child> {
         Command::new(std::env::current_exe()?)
             .arg(if probe { "--watch-test" } else { "--watch-win10" })
@@ -319,6 +353,11 @@ fn launch_watch(host: isize, probe: bool) -> Result<Child> {
             .spawn()
     };
     let mut child = spawn().map_err(|_| err(tr("Could not start the recovery process.")))?;
+    // Live sessions check the ready event after painting. Only the standalone
+    // synthetic recovery test needs to block until it can exit.
+    if !probe {
+        return Ok(child);
+    }
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
         if fs::read_to_string(&path).ok().and_then(|v| v.parse::<u32>().ok()) == Some(child.id()) {
@@ -424,6 +463,8 @@ pub struct Session {
     recovery: Recovery,
     _hotkeys: Hotkeys,
     watcher: Child,
+    ready_by: Option<Instant>,
+    area_failures: u8,
     pub paused: bool,
     active: bool,
 }
@@ -437,7 +478,8 @@ impl Session {
         let hotkeys = Hotkeys::register(host)?;
         let recovery = Recovery::acquire(ticket, true)?;
         let watcher = launch_watch(host, false)?;
-        let session = Self { cover: Cover::Initial, recovery, space: Default::default(), _hotkeys: hotkeys, watcher, paused: false, active: false };
+        let ready_by = Some(Instant::now() + Duration::from_secs(5));
+        let session = Self { cover: Cover::Initial, recovery, space: Default::default(), _hotkeys: hotkeys, watcher, ready_by, area_failures: 0, paused: false, active: false };
         ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(session)
     }
@@ -483,6 +525,7 @@ impl Session {
         }
         self.active = false;
         self.cover = Cover::Initial;
+        self.area_failures = 0;
         self.paused = !self.paused;
         ACTIVE.store(!self.paused, std::sync::atomic::Ordering::Relaxed);
         true
@@ -502,12 +545,23 @@ impl Session {
         }
     }
 
+    pub fn check_pair(&self, windows: impl Iterator<Item = isize>) {
+        let t = self.recovery.ticket;
+        if self.is_covering() && self.recovery.hidden.armed() && self.recovery.expanded.armed() && t.matches() {
+            area::check_pair(t, windows);
+        }
+    }
+
     pub fn is_covering(&self) -> bool {
         self.active && !self.paused && self.cover == Cover::Hidden
     }
 
     pub fn pending(&self) -> bool {
-        matches!(self.cover, Cover::Requested(_))
+        self.ready_by.is_some() || matches!(self.cover, Cover::Requested(_))
+    }
+
+    pub fn explorer_changed(&self) -> bool {
+        !self.recovery.ticket.matches()
     }
 
     pub fn retry_workspace(&self) -> bool {
@@ -519,6 +573,12 @@ impl Session {
         let ticket = self.recovery.ticket;
         if !matches!(self.watcher.try_wait(), Ok(None)) || !ticket.matches() {
             return false;
+        }
+        if let Some(deadline) = self.ready_by {
+            if !self.recovery.ready.armed() {
+                return Instant::now() < deadline;
+            }
+            self.ready_by = None;
         }
         if self.paused {
             return true;
@@ -538,10 +598,13 @@ impl Session {
         }
         match self.cover.observe(Instant::now(), unsafe { IsWindowVisible(h).as_bool() }) {
             Step::Ready => {
-                if floating && !moving {
-                    area::expand(ticket, &self.recovery.expanded);
+                if !floating {
+                    self.area_failures = 0;
+                } else if !moving {
+                    // One retry per maintenance tick, never on a motion frame.
+                    self.area_failures = if area::expand(ticket, &self.recovery.expanded) { 0 } else { self.area_failures.saturating_add(1) };
                 }
-                true
+                self.area_failures < 3
             }
             Step::Wait => true,
             Step::Timeout => false,
@@ -564,6 +627,8 @@ impl Drop for Session {
             recover(Some(self.recovery.ticket.owner), false, Some(&self.recovery));
         }
         self.space.clear();
+        // Wake a retired watcher even when Smooth stays open in preview.
+        self.recovery.retired.arm();
     }
 }
 
@@ -606,6 +671,39 @@ pub fn probe_owner() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_retries_are_bounded_and_stop_at_first_success() {
+        for success in 1..=5 {
+            let mut attempts = 0;
+            let mut waits = vec![];
+            let ok = retry_restore(
+                || {
+                    attempts += 1;
+                    attempts == success
+                },
+                |delay| waits.push(delay.as_millis()),
+            );
+            assert_eq!(ok, success <= 4);
+            assert_eq!(attempts, success.min(4));
+            assert_eq!(waits, [100, 300, 900][..attempts - 1]);
+        }
+    }
+
+    #[test]
+    fn handshake_signals_are_shared_but_never_authorize_hiding() {
+        let ticket = Ticket { owner: process::id(), explorer: process::id(), bar: -42 };
+        let session = Recovery::acquire(ticket, true).unwrap();
+        let watcher = Recovery::acquire(ticket, false).unwrap();
+        assert!(!session.ready.armed() && !watcher.retired.armed());
+        assert!(watcher.ready.arm() && session.ready.armed());
+        assert!(!session.hidden.armed() && !watcher.expanded.armed());
+        assert!(session.retired.arm() && watcher.retired.armed());
+        assert!(Recovery::acquire(ticket, true).is_err());
+        drop(session);
+        drop(watcher);
+        assert!(Recovery::acquire(ticket, true).is_ok());
+    }
 
     #[test]
     fn show_after_async_hide_on_our_zero_size_window() {

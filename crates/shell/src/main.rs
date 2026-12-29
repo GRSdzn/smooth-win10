@@ -15,7 +15,9 @@ mod install;
 mod jobs;
 mod keyboard;
 mod layout;
+mod login;
 mod material;
+mod minrect;
 mod names;
 mod overlay;
 mod pick;
@@ -42,7 +44,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::HiDpi::*;
 
-const HELP: &str = "Smooth Win10 [--try | --replace | --restore | --quit | --check-replacement | --check-notifications | --check-graphics | --render | --version]";
+const HELP: &str = "Smooth Win10 [--try | --replace | --startup | --restore | --quit | --check-replacement | --check-notifications | --check-graphics | --render | --version]";
 
 /// How long to wait for Explorer where there is nothing else to do.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -64,7 +66,7 @@ fn main() {
     let first = arg(0);
     // An unattended invocation cannot replace the user's shell, contact
     // a running copy or recover an unrelated session as a side effect.
-    if first == "--replace" && std::env::var_os("SMOOTH_TEST").is_some() {
+    if matches!(first, "--replace" | "--startup") && std::env::var_os("SMOOTH_TEST").is_some() {
         std::process::exit(2);
     }
     if first == smooth_platform::jump::READER {
@@ -117,12 +119,12 @@ fn main() {
         if let Err(e) = portable::prepare(&util::data_dir()) {
             profile_failure(e, false);
         }
-        if app::start(app::Run { trial: true, hands_off: true, screens: 0 }).is_err() {
+        if app::start(app::Run { trial: true, hands_off: true, screens: 0, allow_automatic: false }).is_err() {
             std::process::exit(1);
         }
         return;
     }
-    if !matches!(first, "" | "--try" | "--replace" | "--restore" | "--quit" | "--check-graphics" | "--render" | "--help" | "-h" | "/?" | "--version") {
+    if !matches!(first, "" | "--try" | "--replace" | "--startup" | "--restore" | "--quit" | "--check-graphics" | "--render" | "--help" | "-h" | "/?" | "--version") {
         std::process::exit(2);
     }
     if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version") {
@@ -140,7 +142,7 @@ fn main() {
         app::select_language(smooth_core::config::Lang::Auto, util::system_look().polish);
     }
     match first {
-        "" | "--try" | "--replace" => run(true),
+        "" | "--try" | "--replace" | "--startup" => run(true, first),
         "--check-graphics" => {
             if let Err(e) = render::run(&[]) {
                 let folder = util::data_dir();
@@ -181,7 +183,9 @@ fn main() {
         "--quit" => {
             // Come back only when it is gone, so that whatever follows can start a new one.
             if let Some(pid) = win::call(win::Call::Quit) {
-                guard::ended(pid, Duration::from_secs(10));
+                if !guard::ended(pid, Duration::from_secs(10)) {
+                    std::process::exit(4);
+                }
             }
         }
         "--install" => end(install::install()),
@@ -196,9 +200,31 @@ fn main() {
     }
 }
 
-fn run(trial: bool) {
+fn automatic_launch(first: &str, recovering: bool, hands_off: bool) -> bool {
+    !recovering && !hands_off && matches!(first, "" | "--startup")
+}
+
+#[test]
+fn automatic_mode_never_applies_to_preview_diagnostics_or_a_stale_session() {
+    for mode in ["", "--startup", "--try", "--replace", "--smoke-test", "--render"] {
+        assert!(!automatic_launch(mode, true, false));
+        assert!(!automatic_launch(mode, false, true));
+        assert_eq!(automatic_launch(mode, false, false), matches!(mode, "" | "--startup"));
+    }
+}
+
+fn run(trial: bool, first: &str) {
+    let sign_in = first == "--startup";
+    let report = |e: &windows::core::Error| {
+        if !sign_in {
+            install::failed(e);
+        }
+    };
     let since = Instant::now();
     while !guard::alone() {
+        if sign_in {
+            return;
+        }
         if replacement::requested() || since.elapsed() >= Duration::from_secs(2) {
             install::failed(&windows::core::Error::new(windows::Win32::Foundation::E_FAIL, smooth_core::i18n::tr("Close the running copy of Smooth Win10 first.")));
             std::process::exit(1);
@@ -209,16 +235,18 @@ fn run(trial: bool) {
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+    let recovering = replacement::has_records();
     if !replacement::restore() {
-        install::failed(&windows::core::Error::new(windows::Win32::Foundation::E_FAIL, smooth_core::i18n::tr("Could not restore the Windows taskbar.")));
+        report(&windows::core::Error::new(windows::Win32::Foundation::E_FAIL, smooth_core::i18n::tr("Could not restore the Windows taskbar.")));
         std::process::exit(1);
     }
     if let Err(e) = portable::prepare(&util::data_dir()) {
-        profile_failure(e, true);
+        profile_failure(e, !sign_in);
     }
     let var = |k: &str| std::env::var(k).ok();
     let screens = var("SMOOTH_SCREEN").map_or(0, |s| s.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).filter(|n| *n < 32).fold(0, |bits, n| bits | 1 << n));
-    let how = app::Run { trial, hands_off: var("SMOOTH_TEST").is_some(), screens };
+    let hands_off = var("SMOOTH_TEST").is_some();
+    let how = app::Run { trial, hands_off, screens, allow_automatic: automatic_launch(first, recovering, hands_off) };
     if !trial {
         // A copy that did not end properly may have left the taskbar hidden.
         taskbar::give_back(PATIENCE);
@@ -236,17 +264,17 @@ fn run(trial: bool) {
             if !trial {
                 taskbar::give_back(PATIENCE);
             }
-            if replacement::requested() {
+            if replacement::requested() || how.allow_automatic {
                 replacement::restore();
             }
-            install::failed(&e);
+            report(&e);
             std::process::exit(1);
         }
         Err(_) => {
             if !trial {
                 taskbar::give_back(PATIENCE);
             }
-            if replacement::requested() {
+            if replacement::requested() || how.allow_automatic {
                 replacement::restore();
             }
             std::process::exit(guard::PANIC as i32);

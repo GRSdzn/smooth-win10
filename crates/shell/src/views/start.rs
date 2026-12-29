@@ -150,12 +150,100 @@ pub(crate) fn visible_pins(st: &State) -> &[String] {
     st.selected_group().map_or_else(|| pinned(st), |group| group.pins.as_slice())
 }
 
+// The last row grows only while a new pin is actually over the grid.
+// Keep the panel size and the installed-app catalogue independent of a drag.
+pub(crate) fn pin_rows(st: &State, cols: usize) -> usize {
+    let pins = visible_pins(st);
+    let insert = matches!(&st.start_drag, Some((key,Some(_))) if !pins.contains(key));
+    (pins.len() + usize::from(insert)).div_ceil(cols).max(1)
+}
+
+/// Resolve the pointer against the original slots, never an animating icon.
+/// A fixed header can accept a pin from anywhere in a long catalogue.
+pub(crate) fn drop_slot(area: Rect, scroll: f32, pos: (f32, f32), cols: usize, count: usize, adding: bool) -> (Option<usize>, f32) {
+    let (x, y) = pos;
+    let slots = count + usize::from(adding);
+    if slots == 0 || x < area.x || x >= area.right() || y < area.y - 30. || y >= area.bottom() {
+        return (None, 0.);
+    }
+    if y < area.y {
+        return (Some(0), -scroll);
+    }
+    let top = y - area.y;
+    let local = scroll + top;
+    let extent = slots.div_ceil(cols) as f32 * TILE;
+    let by = if top < 26. && scroll > 0. {
+        -scroll.min(26.)
+    } else if area.bottom() - y < 26. {
+        (extent - scroll - area.h).clamp(0., 18.)
+    } else {
+        0.
+    };
+    // When the last row is full, the thin space immediately below it
+    // accepts an append. Don't turn the first catalogue row into a target.
+    let hit = if adding && count > 0 && count.is_multiple_of(cols) { extent - TILE + 24. } else { extent };
+    let col = (((x - area.x) / area.w * cols as f32) as usize).min(cols - 1);
+    let i = (local / TILE) as usize * cols + col;
+    ((local < hit).then_some(i.min(slots - 1)), by)
+}
+
+/// Map each original pin to its transient slot. No cloned catalogue and
+/// no preference writes while the pointer moves.
+pub(crate) fn projected(index: usize, from: Option<usize>, to: Option<usize>) -> Option<usize> {
+    let Some(to) = to else { return Some(index) };
+    if from == Some(index) {
+        return None;
+    }
+    let removed = index - usize::from(from.is_some_and(|i| i < index));
+    Some(removed + usize::from(removed >= to))
+}
+
+#[test]
+fn pin_drop_accepts_empty_groups_header_and_wraps_without_stealing_catalogue_clicks() {
+    let a = rect(18., 108., 400., 280.);
+    let at = |scroll, x, y, n, add| drop_slot(a, scroll, (x, y), 4, n, add);
+    assert_eq!(at(0., 80., 126., 0, true), (Some(0), 0.));
+    assert_eq!(at(0., 375., 126., 1, true), (Some(1), 0.));
+    assert_eq!(at(0., 20., 210., 4, true), (Some(4), 0.));
+    assert_eq!(at(0., 20., 256., 4, true), (None, 0.));
+    assert_eq!(at(0., 20., 210., 4, false), (None, 0.));
+    assert_eq!(at(740., 20., 96., 4, true), (Some(0), -740.));
+    assert_eq!(at(740., 20., 111., 4, true), (None, -26.));
+    assert_eq!(at(0., 20., 385., 32, false), (Some(12), 18.));
+    assert_eq!(at(0., 418., 130., 2, false), (None, 0.));
+    assert_eq!(at(0., 17., 96., 2, true), (None, 0.));
+}
+
+#[test]
+fn projected_positions_match_every_final_order() {
+    for n in 0..=17 {
+        for from in (0..n).map(Some).chain([None]) {
+            for to in 0..n + usize::from(from.is_none()) {
+                let mut real = (0..n).collect::<Vec<_>>();
+                let held = from.map(|i| real.remove(i)).unwrap_or(n);
+                real.insert(to, held);
+                for i in 0..n {
+                    let expected = real.iter().position(|&id| id == i && id != held);
+                    assert_eq!(projected(i, from, Some(to)), expected);
+                    assert_eq!(projected(i, from, None), Some(i));
+                }
+            }
+        }
+    }
+}
+
 /// This header stays above the scroll viewport. No command steals an index
 /// from the first row of draggable / keyboard-reorderable tiles.
 fn group_header(ui: &mut Ui, mut row: Rect) {
     use crate::start_groups::{Action, Editor};
     let (st, c) = (ui.st, ui.c);
     let name = st.selected_group().map_or_else(|| tr("All pinned"), |group| group.name.as_str());
+    if st.start_drag.is_some() {
+        let q = row.inset(1., 1.);
+        ui.p.fill(q, 9., c.accent.alpha(0.13));
+        ui.center(&format!("{}  ·  {name}", tr("Drop here to pin")), q, 13., 600, c.text);
+        return;
+    }
     let count = visible_pins(st).len();
     let label = format!("{name}  ·  {count}");
     if row.w >= 168.0 && st.cfg.bar.start_groups.len() < smooth_core::groups::MAX_GROUPS {
@@ -245,7 +333,7 @@ pub fn draw(ui: &mut Ui) {
     a.cut_bottom(10.0);
     let cols = columns(st, a.w);
     group_header(ui, a.cut_top(30.0));
-    let list = visible_pins(st).len().div_ceil(cols).max(1) as f32 * TILE
+    let list = pin_rows(st, cols) as f32 * TILE
         + if recent(st) > 0 { 34.0 + recent(st).div_ceil(2) as f32 * 48.0 } else { 0.0 }
         + if listed(st).is_empty() { 0.0 } else { 34.0 + listed(st).len().div_ceil(cols) as f32 * TILE };
     ui.out.body = Some((a, list));
@@ -321,11 +409,8 @@ fn tile(ui: &mut Ui, r: Rect, id: &str, name: &str, pin: Option<usize>, pixels_o
             spot.tip = Some(name.into());
         }
     }
-    if visible {
-        if pin.is_some() && ui.st.start_drag.as_ref().is_some_and(|(key, _)| key == id) {
-            ui.p.fill(q, 10.0, ui.c.accent.alpha(0.13));
-            ui.p.stroke(q.inset(0.75, 0.75), 10.0, 1.5, ui.c.accent);
-        }
+    // The pinned row has independent composition visuals only during a drag.
+    if visible && (pin.is_none() || ui.st.start_drag.is_none()) {
         if let Some(key) = key.filter(|_| q.w >= 76.0) {
             let badge = rect(q.right() - 17.0, q.y + 5.0, 16.0, 16.0);
             ui.p.fill(badge, 5.0, ui.c.card);
@@ -346,6 +431,11 @@ fn tile(ui: &mut Ui, r: Rect, id: &str, name: &str, pin: Option<usize>, pixels_o
     }
 }
 
+pub(crate) fn pin_face(ui: &mut Ui, id: &str) {
+    // Shortcut badges belong to slots and are restored on drop.
+    tile(ui, ui.p.area(), id, &ui.st.app_name(id), None, true);
+}
+
 pub fn body(ui: &mut Ui) {
     grid(ui, false);
 }
@@ -358,22 +448,14 @@ pub(crate) fn grid(ui: &mut Ui, pixels_only: bool) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
     let cols = columns(st, a.w);
-    let mut pins = std::borrow::Cow::Borrowed(visible_pins(st));
-    if let Some((id, to)) = &st.start_drag {
-        reorder(pins.to_mut(), id, *to);
-    }
-    if pins.is_empty() {
-        ui.text(
-            if st.selected_group().is_some() { tr("Right-click an app to add it to a group.") } else { tr("Right-click an app to pin it here") },
-            a.cut_top(TILE).inset(6.0, 0.0),
-            13.0,
-            400,
-            c.faint,
-        );
+    let pins = visible_pins(st);
+    let mut pinned_area = a.cut_top(pin_rows(st, cols) as f32 * TILE);
+    if pins.is_empty() && st.start_drag.is_none() {
+        ui.text(if st.selected_group().is_some() { tr("Drag an app here to add it to this group") } else { tr("Drag an app here to pin it") }, pinned_area.inset(6.0, 0.0), 13.0, 400, c.faint);
     }
     let rows = pins.chunks(cols);
     let range = grid_rows(rows.len(), a.y, ui.p.visible_area(), pixels_only);
-    let mut pinned_area = a.cut_top(rows.len() as f32 * TILE);
+
     pinned_area.cut_top(range.start as f32 * TILE);
     for (row_index, row) in rows.enumerate().skip(range.start).take(range.len()) {
         let band = pinned_area.cut_top(TILE);

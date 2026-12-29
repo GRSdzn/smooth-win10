@@ -185,6 +185,40 @@ pub enum Glass {
     Solid,
     Clear,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MenuMode {
+    #[default]
+    Follow,
+    Custom,
+    Solid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MenuGlass {
+    pub mode: MenuMode,
+    pub density: u8,
+    pub blur: u8,
+}
+
+#[test]
+fn menus_follow_old_profiles_and_keep_separate_sliders_across_modes() {
+    let old = Config::parse("[bar]\nblur = 91");
+    assert_eq!(old.bar.menu_glass.mode, MenuMode::Follow);
+    let mut c = Config::parse("[bar]\nblur = 91\n[bar.menu_glass]\nmode='custom'\ndensity=130\nblur=0");
+    assert_eq!(c.bar.menu_glass, MenuGlass { mode: MenuMode::Custom, density: 100, blur: 0 });
+    assert_eq!(c.bar.blur, 91);
+    c.bar.menu_glass.mode = MenuMode::Solid;
+    assert_eq!(Config::parse(&toml::to_string(&c).unwrap()).bar.menu_glass, c.bar.menu_glass);
+}
+
+impl Default for MenuGlass {
+    fn default() -> Self {
+        Self { mode: MenuMode::Follow, density: 60, blur: 75 }
+    }
+}
+
 choice!(BatteryText { Inside, Beside, Hidden });
 choice!(Theme { Dark, Light, Auto });
 choice!(MotionStyle { Calm, Springy });
@@ -280,6 +314,8 @@ pub struct General {
     pub name: String,
     pub size: Size,
     pub replace_taskbar: bool,
+    /// Portable Windows 10 opt-in, independent from the upstream installer.
+    pub replace_on_launch: bool,
     pub win_key: bool,
     /// Bind just the Windows key while the Windows 10 replacement is active.
     pub smooth_start: bool,
@@ -377,6 +413,7 @@ pub struct Bar {
     pub hover_zoom: u8,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub module_glass: BTreeMap<Island, ModuleGlass>,
+    pub menu_glass: MenuGlass,
     pub motion: ModuleMotion,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub module_motion: BTreeMap<Island, ModuleMotion>,
@@ -402,6 +439,7 @@ pub struct Bar {
     pub hover_lift: u8,
     pub icon_effect: IconEffect,
     pub animate_launch: bool,
+    pub window_flight: bool,
     pub indicator: AppIndicator,
     pub highlight_active: bool,
     pub minimize: bool,
@@ -655,6 +693,9 @@ impl Bar {
     pub(crate) const fn default_radius() -> u8 {
         10
     }
+    pub(crate) const fn default_window_flight() -> bool {
+        true
+    }
     pub(crate) const fn default_zoom() -> u8 {
         16
     }
@@ -767,6 +808,7 @@ impl Default for General {
             name: String::new(),
             size: Size::Normal,
             replace_taskbar: true,
+            replace_on_launch: false,
             win_key: true,
             smooth_start: true,
             pause_on_saver: false,
@@ -865,6 +907,7 @@ impl Default for Bar {
             corner_radius: Self::default_radius(),
             hover_zoom: Self::default_zoom(),
             module_glass: BTreeMap::new(),
+            menu_glass: MenuGlass::default(),
             motion: ModuleMotion::default(),
             module_motion: BTreeMap::new(),
             hidden_modules: vec![],
@@ -882,6 +925,7 @@ impl Default for Bar {
             hover_lift: 0,
             icon_effect: IconEffect::Pulse,
             animate_launch: true,
+            window_flight: Self::default_window_flight(),
             indicator: AppIndicator::Line,
             highlight_active: false,
             minimize: true,
@@ -1068,6 +1112,8 @@ impl Config {
         self.bar.leave_delay_ms = self.bar.leave_delay_ms.min(1200);
         self.bar.edge_depth = self.bar.edge_depth.clamp(1, 8);
         self.bar.blur = self.bar.blur.min(100);
+        self.bar.menu_glass.blur = self.bar.menu_glass.blur.min(100);
+        self.bar.menu_glass.density = self.bar.menu_glass.density.min(100);
         self.bar.corner_radius = self.bar.corner_radius.min(Bar::MAX_RADIUS);
         self.bar.hover_zoom = self.bar.hover_zoom.clamp(1, Bar::MAX_ZOOM);
         self.bar.module_glass.retain(|_, v| {

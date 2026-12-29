@@ -30,6 +30,8 @@ pub enum Msg {
     Levels([f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
     Net(os::net::Net),
+    VpnList(u64, os::vpn::List),
+    VpnDone(u128, os::vpn::Outcome),
     Screens(os::power::Reading),
     InUse(os::privacy::InUse),
     Notes(os::notify::Event),
@@ -46,6 +48,7 @@ pub enum Msg {
     Taken(bool),
     Icon(String, u64, Option<Pixels>),
     LaunchFailed(String),
+    ClipUnavailable,
     Jumps(std::sync::Weak<os::jump::Request>, Vec<os::jump::Entry>),
     JumpFailed(String),
     /// The id and the name of an app that is gone, or what went wrong.
@@ -151,9 +154,8 @@ impl Link {
 }
 
 /// Loads pictures. Windows takes some 35 ms for one icon of a store app, hence several threads.
-pub struct Loader(Sender<PictureJob>);
+pub struct Loader(Sender<PictureJob>, std::sync::OnceLock<std::sync::mpsc::SyncSender<crate::win10::TrayPermit>>);
 enum PictureJob {
-    Promoted(crate::win10::TrayPermit),
     Icon(String, u64),
     Describe(std::sync::Weak<str>),
     Edge(std::sync::Weak<crate::adaptive::Target>),
@@ -167,10 +169,6 @@ impl Loader {
             thread("pictures", move || loop {
                 let Ok(job) = rx.lock().unwrap().recv() else { return };
                 match job {
-                    PictureJob::Promoted(permit) => {
-                        let icons = crate::win10::background(&permit);
-                        link.send(Msg::Promoted(permit, icons));
-                    }
                     PictureJob::Describe(request) => {
                         let description = request.upgrade().map(|path| os::wins::describe(&path)).unwrap_or_default();
                         link.send(Msg::Name(request, description));
@@ -186,10 +184,23 @@ impl Loader {
                 }
             });
         }
-        Loader(tx)
+        Loader(tx, Default::default())
     }
-    pub fn promoted(&self, permit: crate::win10::TrayPermit) {
-        let _ = self.0.send(PictureJob::Promoted(permit));
+    // MSAA waits on Explorer. Keep it out of both the UI and the Start icon
+    // worker pool. At most one extra worker, created only on first use.
+    pub fn promoted(&self, permit: crate::win10::TrayPermit, link: &Link) -> bool {
+        let tx = self.1.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<crate::win10::TrayPermit>(1);
+            let link = link.clone();
+            thread("tray icons", move || {
+                while let Ok(permit) = rx.recv() {
+                    let icons = if permit.active() { crate::win10::background(&permit) } else { Vec::new() };
+                    link.send(Msg::Promoted(permit, icons));
+                }
+            });
+            tx
+        });
+        tx.try_send(permit).is_ok()
     }
     pub fn describe(&self, names: &mut crate::names::Names) {
         if let Some(request) = names.next_load() {

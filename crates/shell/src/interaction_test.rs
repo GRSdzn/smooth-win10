@@ -41,7 +41,7 @@ fn hidden_volume_and_reveal() -> Result<()> {
     let _queue =
         unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
     unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
-    let mut a = App::new(Run { trial: true, hands_off: true, screens: 1 })?;
+    let mut a = App::new(Run { trial: true, hands_off: true, screens: 1, allow_automatic: false })?;
     if std::env::var("SMOOTH_TEST_LAYOUT").as_deref() == Ok("detached") {
         crate::render::verify_overlay(&a.gfx, &a.screens[0].m)?;
     }
@@ -163,23 +163,13 @@ fn hidden_volume_and_reveal() -> Result<()> {
     drag(&mut a, tray, arrow, false);
     assert!(a.st.on_status("fake"));
     let icon = position(&a, status, |act| matches!(act, Act::Background(_)));
-    let tray = position(&a, Slot::Pop, |act| matches!(act, Act::Background(_)));
-    drag(&mut a, icon, tray, false);
-    assert!(!a.st.on_status("fake"));
-    let pin = position(&a, Slot::Pop, |act| matches!(act,Act::PinBackground(k) if k=="fake"));
-    click(&mut a, pin, Button::Left);
-    assert!(a.st.on_status("fake"));
-    click(&mut a, pin, Button::Left);
-    assert!(!a.st.on_status("fake"));
-    // The compact footer accepts a drop in both directions. The original
-    // click on the icon must not be sent to a background app on release.
+    // Even the empty overflow window must accept the returning icon.
     let screen = &a.screens[0];
-    let footer = crate::views::quick::tray_footer(screen.surface(Slot::Pop).unwrap().rect);
-    let footer = (screen.input, (footer.cx() * screen.scale).round() as i32, (footer.cy() * screen.scale).round() as i32);
-    drag(&mut a, tray, footer, false);
-    assert!(a.st.on_status("fake"));
-    drag(&mut a, tray, footer, false);
+    let grid = screen.surface(Slot::Pop).unwrap().rect;
+    let center = (screen.input, (grid.cx() * screen.scale).round() as i32, (grid.cy() * screen.scale).round() as i32);
+    drag(&mut a, icon, center, false);
     assert!(!a.st.on_status("fake"));
+    let tray = position(&a, Slot::Pop, |act| matches!(act, Act::Background(_)));
     click(&mut a, tray, Button::Middle);
     assert!(a.st.on_status("fake"));
     a.close(false);
@@ -209,10 +199,9 @@ fn hidden_volume_and_reveal() -> Result<()> {
     a.close(false);
     a.settle();
     click(&mut a, arrow, Button::Right);
-    assert_eq!(a.panel(), Some(&What::Quick(Quick::Tray)));
-    position(&a, Slot::Pop, |act| matches!(act, Act::Promoted(_)));
-    click(&mut a, arrow, Button::Right);
-    assert!(a.panel().is_none());
+    position(&a, Slot::Menu, |act| matches!(act, Act::NativeTray));
+    a.close(false);
+    a.settle();
     a.tray_fallback(None);
     a.settle();
     assert_eq!(a.panel(), Some(&What::Quick(Quick::Tray)));
@@ -553,6 +542,16 @@ fn hidden_volume_and_reveal() -> Result<()> {
     drag(&mut a, from, to, false);
     assert_eq!(crate::views::start::pinned(&a.st)[7], "test-0");
     assert_eq!(crate::views::start::pinned(&a.st)[0], "test-1");
+    assert_eq!(a.st.cfg.bar.pins, pins_before);
+    a.st.cfg.bar.start_pins = Some(vec!["test-1".into()]);
+    a.dirty |= topic::VIEW;
+    a.settle();
+    let app = position(&a, Slot::Pop, |act| matches!(act,Act::Launch(k) if k=="test-0"));
+    let first = position(&a, Slot::Pop, |act| matches!(act,Act::Launch(k) if k=="test-1"));
+    drag(&mut a, app, first, true);
+    assert_eq!(crate::views::start::pinned(&a.st), ["test-1"]);
+    drag(&mut a, app, first, false);
+    assert_eq!(crate::views::start::pinned(&a.st), ["test-0", "test-1"]);
     assert_eq!(a.st.cfg.bar.pins, pins_before);
     a.st.cfg.bar.start_pins = saved_pins;
     a.dirty |= topic::VIEW;

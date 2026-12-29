@@ -17,6 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum Key {
     /// The Windows key on its own.
     Win,
+    /// One explicit Win+Shift+S request during taskbar replacement.
+    ScreenClip,
     /// Win+1…9, counted from 0; with Shift: a new window.
     App(usize, bool),
     Quick,
@@ -274,6 +276,10 @@ fn system_chord(key: VIRTUAL_KEY) -> bool {
 pub fn next_layout() -> bool {
     system_chord(VK_SPACE)
 }
+/// Open the Windows display selector or wireless display flyout on a direct click.
+pub fn projection(wireless: bool) -> bool {
+    system_chord(if wireless { VK_K } else { VK_P })
+}
 pub fn action_centre() -> bool {
     system_chord(VK_A)
 }
@@ -294,8 +300,35 @@ pub fn busy() -> bool {
 struct WinTap {
     held: u8,
     chord: bool,
+    clipping: bool,
 }
 impl WinTap {
+    fn screen_clip(h: Held, injected: bool) -> bool {
+        !injected && h.win && h.shift && !h.ctrl && !h.alt
+    }
+
+    // The existing listener posts only the exact shortcut. Run the system
+    // picker on the shell side, never a COM activation inside the hook.
+    fn event(&mut self, key: VIRTUAL_KEY, down: bool, modified: bool, clip: bool) -> Verdict {
+        if self.held == 0 && down && matches!(key, VK_LWIN | VK_RWIN) {
+            // S-up may have been delivered on another desktop.
+            self.clipping = false;
+        }
+        let v = self.step(key, down, modified);
+        if key != VK_S {
+            return v;
+        }
+        if !down {
+            return Verdict { swallow: std::mem::take(&mut self.clipping), ..v };
+        }
+        if !clip || self.held == 0 {
+            self.clipping = false;
+            return v;
+        }
+        let first = !std::mem::replace(&mut self.clipping, true);
+        Verdict { swallow: true, key: first.then_some(Key::ScreenClip), ..v }
+    }
+
     // A key-up can land on the lock screen or another input desktop.
     // Reconcile on Win down only. A real auto-repeat keeps its chord.
     fn resync(&mut self, left_down: bool, right_down: bool) {
@@ -358,20 +391,29 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if START_ONLY.load(Relaxed) {
                     let key = VIRTUAL_KEY(k.vkCode as u16);
                     let modified = matches!(key, VK_LWIN | VK_RWIN) && [VK_SHIFT, VK_MENU, VK_CONTROL].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0);
+                    let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
+                    let clip = key == VK_S
+                        && down
+                        && WinTap::screen_clip(Held { win: held(VK_LWIN) || held(VK_RWIN), shift: held(VK_SHIFT), ctrl: held(VK_CONTROL), alt: held(VK_MENU) }, k.flags.contains(LLKHF_INJECTED));
                     let action = TAP.with_borrow_mut(|s| {
                         if down && s.held != 0 && matches!(key, VK_LWIN | VK_RWIN) {
                             // At WH_KEYBOARD_LL, the async state still describes
                             // the instant before this down message.
                             s.resync(GetAsyncKeyState(VK_LWIN.0 as i32) < 0, GetAsyncKeyState(VK_RWIN.0 as i32) < 0);
                         }
-                        s.step(key, down, modified)
+                        s.event(key, down, modified, clip)
                     });
-                    if action.key == Some(Key::Win) && finish_tap(key) {
-                        STATE.with_borrow(|(_, post)| {
-                            if let Some(post) = post {
-                                post(Key::Win);
-                            }
-                        });
+                    if action.key == Some(Key::ScreenClip) || down && key == VK_SNAPSHOT {
+                        SNIP.store(GetTickCount64(), Relaxed);
+                    }
+                    if action.swallow || action.key == Some(Key::Win) && finish_tap(key) {
+                        if let Some(command) = action.key {
+                            STATE.with_borrow(|(_, post)| {
+                                if let Some(post) = post {
+                                    post(command);
+                                }
+                            });
+                        }
                         return LRESULT(1);
                     }
                     return CallNextHookEx(None, code, w, l);
@@ -565,6 +607,45 @@ mod tests {
         assert!(s.step(VK_LWIN, false, false).key.is_none());
         assert!(s.step(VK_RWIN, false, false).key.is_none());
     }
+    #[test]
+    fn only_a_physical_win_shift_s_is_eligible_and_a_missing_release_recovers() {
+        for mask in 0..32 {
+            let mods = Held { win: mask & 1 != 0, shift: mask & 2 != 0, ctrl: mask & 4 != 0, alt: mask & 8 != 0 };
+            assert_eq!(WinTap::screen_clip(mods, mask & 16 != 0), mask == 3);
+        }
+        let mut tap = WinTap::default();
+        for _ in 0..2 {
+            tap.event(VK_LWIN, true, true, false);
+            assert_eq!(tap.event(VK_S, true, false, true).key, Some(Key::ScreenClip));
+            tap.event(VK_LWIN, false, true, false);
+        }
+    }
+
+    #[test]
+    fn exact_clip_chord_posts_once_and_never_opens_start() {
+        for win in [VK_LWIN, VK_RWIN] {
+            for shift in [VK_LSHIFT, VK_RSHIFT] {
+                for shift_first in [true, false] {
+                    let mut tap = WinTap::default();
+                    let pair = if shift_first { [shift, win] } else { [win, shift] };
+                    for key in pair {
+                        assert_eq!(tap.event(key, true, shift_first, false), Verdict::default());
+                    }
+                    assert_eq!(tap.event(VK_S, true, false, true), Verdict { key: Some(Key::ScreenClip), swallow: true, mask: false });
+                    assert_eq!(tap.event(VK_S, true, false, true), Verdict { swallow: true, ..Default::default() });
+                    assert!(tap.event(VK_S, false, false, false).swallow);
+                    for key in pair {
+                        assert_eq!(tap.event(key, false, false, false), Verdict::default());
+                    }
+                    assert_eq!(tap.event(VK_S, true, false, false), Verdict::default());
+                    assert_eq!(tap.event(win, true, false, false), Verdict::default());
+                    assert_eq!(tap.event(VK_S, true, false, false), Verdict::default());
+                    assert_eq!(tap.event(win, false, false, false), Verdict::default());
+                }
+            }
+        }
+    }
+
     #[test]
     fn lost_win_release_recovers_on_a_new_press_without_reclassifying_auto_repeat() {
         for first in [VK_LWIN, VK_RWIN] {

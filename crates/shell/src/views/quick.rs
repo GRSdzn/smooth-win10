@@ -36,24 +36,33 @@ pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
     s.tip = Some(tip);
     ui.picture(&IconRef::File(format!("tray:{i}")), q.center(16.0, 16.0));
 }
-const GRID_PAD: f32 = 12.0;
-const TRAY_CELL: f32 = 76.0;
+const GRID_PAD: f32 = 8.0;
+const TRAY_CELL: f32 = 40.;
+
+fn tray_columns(width: f32) -> usize {
+    ((width / TRAY_CELL).floor() as usize).max(1)
+}
+
+fn grid_keys(st: &State, width: f32) -> impl Iterator<Item = &str> {
+    let shown = st.status_tray(width);
+    st.tray_keys().filter(move |k| !shown.contains(k))
+}
 
 fn grid_size(st: &State, ctx: Ctx) -> (f32, f32) {
-    let n = st.tray_keys().count().max(1);
-    let width = (n.clamp(2, 4) as f32 * 94.0 + GRID_PAD * 2.0).max(260.0).min((ctx.w - 16.0).max(1.0));
-    let cols = ((width - GRID_PAD * 2.0) / 86.0).floor().max(1.0) as usize;
-    let h = GRID_PAD * 2.0 + 40.0 + n.div_ceil(cols) as f32 * TRAY_CELL + 34.0;
-    (width, h.min(414.0).min(crate::layout::panel_height(st, ctx)))
+    let n = grid_keys(st, ctx.w).count();
+    let cells = if n == 0 {
+        180.
+    } else {
+        let rows = n.div_ceil(6);
+        n.div_ceil(rows) as f32 * TRAY_CELL
+    };
+    let width = (cells + GRID_PAD * 2.).min((ctx.w - 16.).max(1.));
+    let cols = tray_columns(width - GRID_PAD * 2.);
+    let h = GRID_PAD * 2. + n.max(1).div_ceil(cols) as f32 * TRAY_CELL;
+    (width, h.min(414.).min(crate::layout::panel_height(st, ctx)))
 }
 
-/// The same footer is drawn and hit-tested, including at fractional DPI.
-pub(crate) fn tray_footer(area: Rect) -> Rect {
-    area.inset(GRID_PAD, GRID_PAD).cut_bottom(34.0)
-}
-
-pub(super) fn background_icon(ui: &mut Ui, key: &str, r: Rect, grid_pin: Option<bool>) {
-    let on_bar = grid_pin.is_none();
+pub(super) fn background_icon(ui: &mut Ui, key: &str, r: Rect, on_bar: bool) {
     let st = ui.st;
     let info = st.background.iter().find(|e| e.layout_key() == key);
     let (label, app, act, alt) = if let Some(i) = info {
@@ -61,15 +70,11 @@ pub(super) fn background_icon(ui: &mut Ui, key: &str, r: Rect, grid_pin: Option<
     } else {
         (st.app_name(key), Some(key), Act::Promoted(key.into()), Act::Open(What::Menu(Menu::App(key.into()))))
     };
-    let pinned = grid_pin.unwrap_or(true);
     let c = ui.c;
     let q = if on_bar { r } else { r.inset(3.0, 3.0) };
     let bluetooth = crate::win10::bluetooth_icon(&label) && app.is_none();
-    if !on_bar {
-        ui.p.fill(q, 10.0, if pinned { c.accent.alpha(0.09) } else { c.card });
-        ui.center(if bluetooth { "Bluetooth" } else { &label }, rect(q.x + 4.0, q.bottom() - 26.0, q.w - 8.0, 18.0), 11.5, 500, c.text);
-    }
-    let picture = if on_bar { q.center(18.0, 18.0) } else { rect(q.cx() - 12.0, q.y + 13.0, 24.0, 24.0) };
+    let size = if on_bar { 18. } else { 21. };
+    let picture = q.center(size, size);
     if bluetooth {
         ui.p.icon(g::BLUETOOTH, picture, picture.h * 0.9, c.text);
     } else if let Some(id) = app {
@@ -94,58 +99,29 @@ pub(super) fn background_icon(ui: &mut Ui, key: &str, r: Rect, grid_pin: Option<
         label.clone()
     });
     spot.drag = Some(key.to_owned());
-    if !on_bar {
-        let options = Act::Open(What::Menu(Menu::TrayIcon(key.into())));
-        let more = rect(q.x, q.y, 24.0, 26.0);
-        ui.p.icon(g::MORE, more, 12.0, c.dim);
-        let hint = tr("Icon options");
-        let s = ui.spot(more, &format!("{hint} · {label}"), 7.0, options.clone());
-        s.tip = Some(hint.into());
-        s.alt = options.clone();
-        let pin = rect(q.right() - 26.0, q.y, 26.0, 26.0);
-        let hint = if pinned { tr("Move to hidden icons") } else { tr("Pin to the bar") };
-        if pinned {
-            ui.p.fill(pin.inset(3.0, 3.0), 7.0, c.accent.alpha(0.16));
-        }
-        ui.p.icon(if pinned { g::UP } else { g::PIN }, pin, 11.0, if pinned { c.accent } else { c.dim });
-        let action = ui.spot(pin, &format!("{hint} · {label}"), 7.0, Act::PinBackground(key.into()));
-        action.tip = Some(hint.into());
-        action.drag = Some(key.to_owned());
-        action.alt = options;
-        action.role = Role::Toggle(pinned);
-    }
 }
 
 fn overflow(ui: &mut Ui) {
-    let mut list = ui.p.area().inset(GRID_PAD, GRID_PAD);
-    let mut heading = list.cut_top(32.0);
-    ui.button(heading.cut_right(92.0), Some(g::WINDOW), "Windows", Kind::Normal, Act::NativeTray);
-    ui.text(tr("Tray icons"), heading.inset(6.0, 0.0), 14.0, 600, ui.c.text);
-    list.cut_top(8.0);
-    let foot = tray_footer(ui.p.area());
-    list.cut_bottom(foot.h);
-    if let Some((key, target)) = &ui.st.tray_drag {
-        let hint = match target {
-            Some(TrayDrop::At(_)) => tr("Move here"),
-            Some(TrayDrop::Pin) => tr("Pin to the bar"),
-            Some(TrayDrop::Hide) => tr("Move to hidden icons"),
-            None if ui.st.status_tray(ui.ctx.w).contains(&key.as_str()) => tr("Move to hidden icons"),
-            None => tr("Pin to the bar"),
-        };
-        let r = foot.inset(2.0, 2.0);
-        let active = target.is_some();
-        ui.p.fill(r, 9.0, ui.c.accent.alpha(if active { 0.22 } else { 0.08 }));
-        ui.p.stroke(r, 9.0, 1.0, ui.c.accent.alpha(if active { 0.70 } else { 0.28 }));
-        ui.center(hint, r, 12.0, 600, ui.c.text);
-    } else if ui.st.tray_keys().next().is_some() {
-        ui.center(tr("Middle click to move"), foot, 11.5, 400, ui.c.dim);
+    let list = ui.p.area().inset(GRID_PAD, GRID_PAD);
+    let count = grid_keys(ui.st, ui.ctx.w).count();
+    if matches!(&ui.st.tray_drag, Some((_, Some(TrayDrop::Hide)))) {
+        let target = list.inset(-3., -3.);
+        ui.p.fill(target, 10., ui.c.accent.alpha(0.10));
+        ui.p.stroke(target, 10., 1., ui.c.accent.alpha(0.55));
     }
-    let count = ui.st.tray_keys().count();
     if count == 0 {
-        ui.center(if ui.st.tray_loading { tr("Loading tray icons…") } else { tr("No tray icons") }, list, 13.0, 400, ui.c.dim);
+        let message = if ui.st.tray_loading {
+            tr("Loading tray icons…")
+        } else if ui.st.tray_slow {
+            tr("Tray is busy. Try Windows.")
+        } else {
+            tr("No tray icons")
+        };
+        ui.center(message, list, 13.0, 400, ui.c.dim);
+        let label = tr("Windows tray");
+        ui.spot(list, label, 9., Act::NativeTray).tip = Some(label.into());
     } else {
-        let cols = (list.w / 86.0).floor().max(1.0) as usize;
-        ui.out.body = Some((list, count.div_ceil(cols) as f32 * TRAY_CELL));
+        ui.out.body = Some((list, count.div_ceil(tray_columns(list.w)) as f32 * TRAY_CELL));
     }
 }
 
@@ -452,16 +428,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
             Act::Wifi(!on),
             Some(Act::Open(What::Quick(Quick::Wifi))),
         ),
-        w => wide(
-            ui,
-            row[0],
-            net_glyph(st),
-            tr("Network"),
-            name,
-            n.online,
-            if w.is_some() { Act::Open(What::Quick(Quick::Wifi)) } else { Act::Url("ms-settings:network".into()) },
-            w.map(|_| Act::Open(What::Quick(Quick::Wifi))),
-        ),
+        _ => wide(ui, row[0], net_glyph(st), tr("Network"), name, n.online, Act::Open(What::Quick(Quick::Wifi)), None),
     }
     let bt = n.bluetooth.unwrap_or(false);
     let sub = match n.devices.iter().find(|d| d.connected) {
@@ -538,6 +505,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
     ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
     ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
     ui.icon_button(foot.cut_right(36.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
+    ui.icon_button(foot.cut_right(36.), g::EDIT, tr("Edit quick actions"), Act::QuickEditor);
     if let Some(b) = &st.battery {
         ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, c.text);
         foot.cut_left(6.0);
@@ -563,8 +531,8 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
         (g::PICTURE, tr("Screenshot"), None, Act::Url("ms-screenclip:".into())),
         (g::PICKER, tr("Colour picker"), None, Act::ColorPicker),
         (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into())),
-        (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
-        (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess".into())),
+        (g::CAST, tr("Cast"), None, Act::Projection(true)),
+        (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess-display".into())),
     ];
     let mut it = tiles.into_iter();
     for _ in 0..2 {
@@ -578,24 +546,124 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
 }
 
 const WIFI_FORM: f32 = 106.0;
+const VPN_ROW: f32 = 56.;
+const GROUP: f32 = 28.;
+
+fn wifi_rows(st: &State) -> bool {
+    st.net.wifi == Some(true) && !st.net.blocked && !st.net.networks.is_empty()
+}
+
+fn network_height(st: &State) -> f32 {
+    let vpn = if st.vpn.items.is_empty() { 0. } else { GROUP + VPN_ROW * st.vpn.items.len() as f32 + 8. };
+    let wifi = if wifi_rows(st) {
+        let editing = st.wifi_ask.as_deref().is_some_and(|id| st.net.networks.iter().any(|w| w.ssid == id));
+        st.net.networks.len() as f32 * 48. + if editing { WIFI_FORM } else { 0. }
+    } else if st.net.blocked {
+        144.
+    } else {
+        88.
+    };
+    vpn + GROUP + wifi + if st.vpn.incomplete { 40. } else { 0. }
+}
 
 fn wifi(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
-    let on = st.net.wifi.unwrap_or(false);
-    head(ui, &mut a, &radio_title(st, Device::Wifi, "Wi-Fi"), st.net.wifi.map(|on| (on, Act::Wifi(!on))));
-    let foot = a.cut_bottom(36.0);
-    ui.button(foot, None, tr("Network settings"), Kind::Normal, Act::Url("ms-settings:network-wifi".into()));
-    a.cut_bottom(10.0);
-    if !on {
-        ui.empty(a, g::WIFI[0], tr("Wi-Fi is off"), "");
-    } else if st.net.blocked {
-        ui.empty(rect(a.x, a.y, a.w, a.h - 40.0), g::PLACE, tr("Windows hides the network list"), tr("Allow location access for desktop apps"));
-        ui.button(rect(a.cx() - 90.0, a.bottom() - 110.0, 180.0, 34.0), None, tr("Open settings"), Kind::Normal, Act::Url("ms-settings:privacy-location".into()));
-    } else if st.net.networks.is_empty() {
-        ui.empty(a, g::WIFI[4], tr("Looking for networks…"), "");
-    } else {
-        let ask = f32::from(st.wifi_ask.as_deref().is_some_and(|id| st.net.networks.iter().any(|w| w.ssid == id)) as u8) * WIFI_FORM;
-        ui.out.body = Some((a, st.net.networks.len() as f32 * 48.0 + ask));
+    let mut h = a.cut_top(36.);
+    ui.icon_button(h.cut_left(32.), g::BACK, tr("Quick settings"), Act::Open(What::Quick(Quick::Main)));
+    h.cut_left(8.);
+    if let Some(on) = st.net.wifi {
+        ui.toggle(h.cut_right(46.), 0., 10., on, "Wi-Fi", Act::Wifi(!on));
+        let radio = radio_title(st, Device::Wifi, "Wi-Fi");
+        let length = (ui.p.measure(&radio, 12., 500) + 12.).min(h.w * 0.56);
+        ui.right(&radio, h.cut_right(length).inset(5., 0.), 12., 500, ui.c.dim);
+    }
+    ui.text(tr("Networks"), h, 15., 600, ui.c.text);
+    a.cut_top(6.);
+    let foot = a.cut_bottom(36.).columns(2, 8.);
+    ui.button(foot[0], None, tr("Network settings"), Kind::Normal, Act::Url("ms-settings:network".into()));
+    ui.button(foot[1], Some(g::SETTINGS), tr("VPN settings"), Kind::Normal, Act::Url("ms-settings:network-vpn".into()));
+    a.cut_bottom(10.);
+    ui.out.body = Some((a, network_height(st)));
+}
+
+fn group(ui: &mut Ui, a: &mut Rect, title: &str) {
+    let area = a.cut_top(GROUP).inset(5., 0.);
+    ui.text(title, area, 12., 600, ui.c.dim);
+}
+
+fn vpn_rows(ui: &mut Ui, a: &mut Rect) {
+    use smooth_platform::vpn::Status;
+    let (st, c) = (ui.st, ui.c);
+    if !st.vpn.items.is_empty() {
+        group(ui, a, "VPN");
+        for entry in &st.vpn.items {
+            let online = matches!(entry.status, Status::Online(_));
+            let busy = st.vpn_pending == Some(entry.id);
+            let error = st.vpn_error == Some(entry.id);
+            let r = a.cut_top(VPN_ROW).inset(0., 2.);
+            ui.p.fill(r, 10., if online { c.accent.alpha(0.10) } else { c.card });
+            let mut line = r.inset(12., 0.);
+            let icon = line.cut_left(24.);
+            ui.p.icon(g::SHIELD, icon, 18., if online { c.good } else { c.text });
+            line.cut_left(10.);
+            let description = if busy || entry.status == Status::Changing {
+                if online {
+                    tr("Disconnecting…")
+                } else {
+                    tr("Connecting…")
+                }
+            } else if error {
+                tr("Check VPN settings")
+            } else if online {
+                tr("Connected")
+            } else if entry.status == Status::Unavailable {
+                tr("Not available")
+            } else {
+                tr("Not connected")
+            };
+            let hint = if entry.shared { format!("{description} · {}", tr("All users")) } else { description.to_owned() };
+            if matches!(entry.status, Status::Offline | Status::Online(_)) && st.vpn_pending.is_none() {
+                let label = if online { tr("Disconnect") } else { tr("Connect") };
+                let width = (ui.p.measure(label, 13., 600) + 24.).clamp(84., 136.);
+                let area = line.cut_right(width).center(width, 32.);
+                let b = ui.button(area, None, label, Kind::Normal, Act::Vpn(std::sync::Arc::new(entry.clone())));
+                b.label = format!("{label} · {}", entry.name);
+                b.detail = hint.clone();
+                b.tip = Some(format!("{} · {hint}", b.label));
+                line.cut_right(8.);
+            }
+            ui.text(&entry.name, rect(line.x, line.y + 6., line.w, 21.), 13., 600, c.text);
+            ui.text(
+                if entry.shared && ui.p.measure(&hint, 11.5, 400) > line.w { description } else { &hint },
+                rect(line.x, line.y + 27., line.w, 17.),
+                11.5,
+                400,
+                if error {
+                    c.warn
+                } else if online {
+                    c.good
+                } else {
+                    c.dim
+                },
+            );
+        }
+        a.cut_top(8.);
+    }
+    if st.vpn.incomplete {
+        let r = a.cut_top(40.).inset(0., 3.);
+        ui.button(r, Some(g::SETTINGS), tr("Open VPN in Windows"), Kind::Quiet, Act::Url("ms-settings:network-vpn".into()));
+    }
+    group(ui, a, "Wi-Fi");
+    if !wifi_rows(st) {
+        if st.net.wifi != Some(true) {
+            let label = if st.net.wifi.is_none() { tr("Not available") } else { tr("Wi-Fi is off") };
+            ui.empty(a.cut_top(88.), g::WIFI[0], label, "");
+        } else if st.net.blocked {
+            ui.empty(a.cut_top(108.), g::PLACE, tr("Windows hides the network list"), tr("Allow location access for desktop apps"));
+            ui.button(a.cut_top(36.).center(180., 32.), None, tr("Open settings"), Kind::Normal, Act::Url("ms-settings:privacy-location".into()));
+        } else {
+            ui.empty(a.cut_top(88.), g::WIFI[4], tr("Looking for networks…"), "");
+        }
     }
 }
 
@@ -714,12 +782,13 @@ pub fn body(ui: &mut Ui, q: Quick) {
     let mut a = ui.p.area();
     match q {
         Quick::Tray if st.tray.is_empty() => {
-            let keys: Vec<_> = st.tray_keys().collect();
-            let shown = st.status_tray(ui.ctx.w);
-            let cols = (a.w / 86.0).floor().max(1.0) as usize;
+            let keys = grid_keys(st, ui.ctx.w).collect::<Vec<_>>();
+            let cols = tray_columns(a.w);
             for row in keys.chunks(cols) {
-                for (key, r) in row.iter().zip(a.cut_top(TRAY_CELL).columns(cols, 0.0)) {
-                    background_icon(ui, key, r, Some(shown.contains(key)));
+                let area = a.cut_top(TRAY_CELL);
+                let width = area.w * row.len() as f32 / cols as f32;
+                for (key, r) in row.iter().zip(area.center(width, area.h).columns(row.len(), 0.)) {
+                    background_icon(ui, key, r, false);
                 }
             }
         }
@@ -739,6 +808,10 @@ pub fn body(ui: &mut Ui, q: Quick) {
             }
         }
         Quick::Wifi => {
+            vpn_rows(ui, &mut a);
+            if !wifi_rows(st) {
+                return;
+            }
             for w in &st.net.networks {
                 let r = a.cut_top(48.0).inset(0.0, 2.0);
                 let action = if w.connected {
@@ -925,14 +998,19 @@ mod tests {
         assert_eq!(st.status_tray(780.0), ["e"]);
         assert_eq!(st.status_tray(960.0), ["e", "b"]);
         assert_eq!(st.status_tray(1920.0), ["e", "b", "c", "d", "f"]);
-        for width in [360.0, 780.0, 960.0, 1920.0] {
-            let ctx = Ctx { strip: None, apps: 1, monitor: 1, w: width, h: 480.0 };
-            let (w, h) = grid_size(&st, ctx);
-            let foot = tray_footer(rect(90.0, 50.0, w, h));
-            assert_eq!(foot.bottom(), 50.0 + h - GRID_PAD);
-            assert_eq!(foot.w, w - 2.0 * GRID_PAD);
-            assert!(foot.y > 50.0 + GRID_PAD + 40.0);
-        }
+        assert_eq!(grid_keys(&st, 1920.).collect::<Vec<_>>(), ["a"]);
+        let ctx = Ctx { strip: None, apps: 1, monitor: 1, w: 1920., h: 1080. };
+        assert_eq!(grid_size(&st, ctx), (56., 56.));
+        assert_eq!(grid_size(&st, Ctx { w: 960., ..ctx }), (176., 56.));
+        assert_eq!(grid_keys(&st, 960.).collect::<Vec<_>>(), ["a", "c", "d", "f"]);
+        st.promoted.push("g".into());
+        st.cfg.bar.tray_hidden.clone_from(&st.promoted);
+        // Explicit pins still win if a profile also lists the icon as hidden.
+        assert_eq!(grid_size(&st, ctx), (216., 56.));
+        st.cfg.bar.tray_pins.clear();
+        assert_eq!(grid_size(&st, ctx), (176., 96.));
+        st.promoted.clear();
+        assert_eq!(grid_size(&st, ctx), (196., 56.));
     }
 
     #[test]

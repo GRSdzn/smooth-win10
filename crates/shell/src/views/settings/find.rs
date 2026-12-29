@@ -46,7 +46,10 @@ fn aliases(title: &str) -> &'static str {
     LANGUAGES[locale]
         .get_or_init(|| {
             [
+                ("Start with Windows", "startup autostart sign in login автозапуск автозагрузка вход запуск logowanie uruchamianie"),
+                ("Replace the taskbar on launch", "taskbar replacement replace задача замена панели задач zastąp pasek zadań"),
                 ("Hide by itself", "auto hide autohide автоскрытие скрывать прятать ukrywanie"),
+                ("Menus and settings", "settings menu transparent opacity blur glass прозрачность меню пуск размытие центр уведомлений tło menu rozmycie ustawienia"),
                 ("Module glass", "glass opacity acrylic transparency blur стекло прозрачность размытие szkło przezroczystość rozmycie"),
                 ("Now playing on the bar", "player music video плеер музыка видео odtwarzacz muzyka"),
                 ("Quick actions", "wifi bluetooth tiles quick action buttons плитки кнопки вайфай блютуз быстрые действия kafelki przyciski"),
@@ -204,7 +207,9 @@ impl Entry {
     }
 
     fn action(&self) -> Act {
-        if self.root {
+        // The editor sits at the top. A previous visit may have scrolled
+        // down to the calendar, beyond the last tile.
+        if self.root && self.page != Page::Home {
             Act::Open(What::Settings(self.page))
         } else {
             Act::SettingAt(self.page, self.top)

@@ -152,6 +152,7 @@ pub enum Slot {
 }
 
 mod air;
+mod launch;
 mod previews;
 use air::{timing, Phase, Pose, Slide};
 
@@ -173,6 +174,7 @@ pub struct Overlay {
     cue_time: Duration,
     bars: ContainerVisual,
     frost: crate::frost::Frost,
+    menu_frost: crate::frost::Frost,
     clips: air::ClipClock,
     refresh_hz: u32,
     period: Duration,
@@ -204,6 +206,7 @@ pub struct Overlay {
     shot_flight: Option<ContainerVisual>,
     /// What is being dragged out of the stash.
     held: Option<Held>,
+    tile_ghost: Option<ContainerVisual>,
     region: Vec<crate::frost::Region>,
     input_scratch: Vec<crate::frost::Region>,
     input_at: Instant,
@@ -275,6 +278,7 @@ impl Overlay {
             cue_time: Duration::ZERO,
             bars,
             frost: Default::default(),
+            menu_frost: Default::default(),
             clips: Default::default(),
             refresh_hz: m.refresh_rate(),
             period: air::frame_period(60, false),
@@ -301,6 +305,7 @@ impl Overlay {
             fading_drags: vec![],
             shot_flight: None,
             held: None,
+            tile_ghost: None,
             region: vec![],
             input_scratch: vec![],
             input_at: Instant::now(),
@@ -388,35 +393,44 @@ impl Overlay {
         Ok(())
     }
 
-    /// Keep pages, icons, scroll position and animation carriers alive while
-    /// dragging a glass slider. Windows 10 blur strength uses the mask alone.
-    pub fn recolour(&self, st: &State, before: Option<&Bar>) -> Result<()> {
-        let bar = &st.cfg.bar;
-        for (i, s) in &self.bar {
-            if matches!(s.what, What::Island(_))
-                && before
-                    .is_none_or(|old| old.tint_for(*i, st.cfg.look.tint) != bar.tint_for(*i, st.cfg.look.tint) || matches!(self.style.backdrop, Backdrop::Live) && old.blur_for(*i) != bar.blur_for(*i))
-            {
-                Surface::module_style(&s.glass, st, &self.style, *i)?;
+    fn recolour_menus(&self, st: &State) -> Result<()> {
+        for s in self.bar.iter().map(|(_, s)| s).chain([&self.pop, &self.sheet, &self.menu].into_iter().flatten()) {
+            if !matches!(s.what, What::Island(_)) {
+                Surface::menu_style(&s.glass, st, &self.style, self.scale)?;
             }
         }
         Ok(())
     }
 
-    /// One drag changes a single tint or the blur of modules without overrides.
-    /// On Win10 the separate frost windows consume blur in moving_glass.
+    /// Keep pages, icons, scroll position and animation carriers alive while dragging.
+    pub fn recolour(&self, st: &State, before: Option<&Bar>) -> Result<()> {
+        let bar = &st.cfg.bar;
+        for (i, s) in &self.bar {
+            if matches!(s.what, What::Island(_)) && before.is_none_or(|old| old.tint_for(*i, st.cfg.look.tint) != bar.tint_for(*i, st.cfg.look.tint) || old.blur_for(*i) != bar.blur_for(*i)) {
+                Surface::module_style(&s.glass, st, &self.style, *i)?;
+            }
+        }
+        if before.is_none_or(|old| old.blur != bar.blur || old.menu_glass != bar.menu_glass) {
+            self.recolour_menus(st)?;
+        }
+        Ok(())
+    }
+
+    /// Update the tint and DWM coverage independently of the content layer.
     pub fn slider_glass(&self, st: &State, slider: &crate::state::Slide) -> Result<()> {
         for (i, s) in &self.bar {
             let update = match slider {
                 crate::state::Slide::ModuleTint(target) => target == i,
-                crate::state::Slide::Blur(target) if matches!(self.style.backdrop, Backdrop::Live) => {
-                    target.map_or_else(|| st.cfg.bar.module_glass.get(i).is_none_or(|m| m.blur.is_none()), |v| v == *i)
-                }
+                crate::state::Slide::Blur(target) => target.map_or_else(|| st.cfg.bar.module_glass.get(i).is_none_or(|m| m.blur.is_none()), |v| v == *i),
                 _ => false,
             };
             if update && matches!(s.what, What::Island(_)) {
                 Surface::module_style(&s.glass, st, &self.style, *i)?;
             }
+        }
+        use crate::state::Slide;
+        if matches!(slider, Slide::MenuDensity | Slide::MenuBlur) || matches!(slider, Slide::Blur(None)) && st.cfg.bar.menu_glass.mode == smooth_core::config::MenuMode::Follow {
+            self.recolour_menus(st)?;
         }
         Ok(())
     }
@@ -520,7 +534,22 @@ impl Overlay {
         }
         // The indicator has its own visual. Once the last carrier is hidden,
         // keep only a bit mask of background changes until a surface is needed.
-        const BACKGROUND: u32 = topic::APPS | topic::ICONS | topic::MEDIA | topic::SOUND | topic::NET | topic::STATS | topic::LANGUAGE | topic::TRAY | topic::PRIVACY | topic::POWER | topic::PLAYERS;
+        const BACKGROUND: u32 = topic::CLOCK
+            | topic::AGENDA
+            | topic::TIMER
+            | topic::NOTES
+            | topic::WEATHER
+            | topic::APPS
+            | topic::ICONS
+            | topic::MEDIA
+            | topic::SOUND
+            | topic::NET
+            | topic::STATS
+            | topic::LANGUAGE
+            | topic::TRAY
+            | topic::PRIVACY
+            | topic::POWER
+            | topic::PLAYERS;
         if self.side == Side::Gone
             && self.hide_at.is_none()
             && !self.bar.is_empty()
@@ -841,7 +870,7 @@ impl Overlay {
             if strength == 0 {
                 continue;
             }
-            let amount = (f32::from(strength) * pose.opacity * pose.opacity).round() as u8;
+            let amount = (f32::from(strength) * pose.opacity).round() as u8;
             if amount == 0 && !moving {
                 continue;
             }
@@ -892,6 +921,32 @@ impl Overlay {
         let now = Instant::now();
         self.resizing = self.moving_layout(now);
         self.mask_at(&st.cfg.bar, now, Some(delay));
+        self.panel_masks(st, delay);
+    }
+
+    // Menus have independent lifetimes. An island sliding away must never
+    // recycle a live menu's HWND or leave a rectangle after a menu closes.
+    fn panel_masks(&mut self, st: &State, delay: Duration) {
+        let alpha = crate::frost::strength(crate::material::finish(st, None).blur);
+        if alpha == 0 || smooth_platform::util::win11() {
+            self.menu_frost.disable();
+            return;
+        }
+        let mut shapes = [(0, 0, 0, 0, 0); 4];
+        let mut n = 0;
+        for s in self.bar.iter().filter(|(i, _)| self.side.shows(*i)).map(|(_, s)| s).chain([&self.pop, &self.sheet, &self.menu].into_iter().flatten()) {
+            if matches!(s.what, What::Island(_) | What::Carried(_) | What::Tip(_)) || n == shapes.len() {
+                continue;
+            }
+            let target = s.glass.target();
+            let r = target.rect;
+            let shape = (r.x.round() as i32, r.y.round() as i32, r.right().round() as i32, r.bottom().round() as i32, target.radius.round() as i32);
+            if shape.0 >= 0 && shape.1 >= 0 && shape.2 <= self.m.w && shape.3 <= self.m.h && shape.2 > shape.0 && shape.3 > shape.1 {
+                shapes[n] = shape;
+                n += 1;
+            }
+        }
+        self.menu_frost.update(self.show, (self.m.x, self.m.y), &shapes[..n], &[alpha; 4][..n], delay);
     }
 
     /// During motion, the blur is driven by moving_glass. Only update the
@@ -1259,6 +1314,52 @@ impl Overlay {
         let (x, y, r) = (at.0 - self.m.x, at.1 - self.m.y, (w.max(h) * self.scale) as i32 + 40);
         x > -r && x < self.m.w + r && y > -r && y < self.m.h + r
     }
+    // A single, cached sprite follows the captured pointer. It never takes
+    // input or creates a native window, and never reads the desktop.
+    pub fn drag_icon(&mut self, st: &State, motion: Motion, id: &str, start: bool, at: (i32, i32)) -> Result<()> {
+        use smooth_compose::glass::{fade, zoom};
+        use windows_numerics::Vector3;
+        let size = if start { 48. } else { 30. };
+        let k = self.scale;
+        let half = (size * k * 0.5).round();
+        if self.tile_ghost.is_none() {
+            let root = self.gfx.compositor.CreateContainerVisual()?;
+            let layer = self.gfx.layer()?;
+            layer.paint(size, size, k, |p| {
+                let r = p.area().inset(2., 2.);
+                let info = if start { None } else { st.background.iter().find(|i| i.layout_key() == id) };
+                let app = info.and_then(|i| i.app.as_deref()).unwrap_or(id);
+                if let Some(bitmap) = st.lookup_icon(app, |_| {}) {
+                    p.image_fit(&bitmap, r, 1.);
+                } else if info.is_some_and(|i| crate::win10::bluetooth_icon(&i.name)) {
+                    p.icon(crate::ui::g::BLUETOOTH, r, r.w * 0.9, st.pal.text);
+                } else {
+                    crate::ui::draw_sprite(p, &st.pal, &crate::ui::Drawn::Window, r);
+                }
+            })?;
+            root.Children()?.InsertAtTop(&layer.visual)?;
+            root.SetCenterPoint(Vector3 { X: half, Y: half, Z: 0. })?;
+            let time = motion.content_in().min(Duration::from_millis(115));
+            fade(&root, Some(0.35), 0.94, time, Duration::ZERO)?;
+            zoom(&root, Some(0.82), 1., time)?;
+            self.panels.Children()?.InsertAtTop(&root)?;
+            self.tile_ghost = Some(root);
+        }
+        self.tile_ghost.as_ref().unwrap().SetOffset(Vector3 { X: (at.0 - self.m.x) as f32 - half, Y: (at.1 - self.m.y) as f32 - half - (5. * k).round(), Z: 0. })
+    }
+
+    pub fn release_icon(&mut self, motion: Motion) {
+        let Some(v) = self.tile_ghost.take() else { return };
+        let time = motion.content_in().min(Duration::from_millis(95));
+        if time.is_zero() {
+            let _ = self.panels.Children().and_then(|c| c.Remove(&v));
+            return;
+        }
+        let _ = smooth_compose::glass::fade(&v, None, 0., time, Duration::ZERO);
+        let _ = smooth_compose::glass::zoom(&v, None, 0.82, time);
+        self.fading_drags.push((v, Instant::now() + time));
+    }
+
     /// Something of the stash hangs on the pointer. Screens next to each other show their part of it.
     pub fn hold(&mut self, motion: Motion, b: &Bitmap, size: (f32, f32), at: (i32, i32), lean: f32) -> Result<()> {
         let k = self.scale;
@@ -1405,7 +1506,8 @@ impl Overlay {
             self.mask_at(bar, now, None);
         }
         soon(self.clips.due);
-        soon(self.frost.tick(self.show, (self.m.x, self.m.y), now));
+        soon(self.frost.tick(self.show, (self.m.x, self.m.y), now, self.period));
+        soon(self.menu_frost.tick(self.show, (self.m.x, self.m.y), now, self.period));
         let panels = &self.panels;
         self.fading_drags.retain(|(v, t)| {
             if now >= *t {
@@ -1429,6 +1531,7 @@ impl Overlay {
         if self.side != Side::Gone || self.handle_visible() {
             win::raise(self.show);
             self.frost.raise(self.show);
+            self.menu_frost.raise(self.show);
             win::raise(self.input);
         } else if !self.kept_off && !self.region.is_empty() {
             win::raise(self.input);
@@ -1448,6 +1551,7 @@ impl Drop for Overlay {
         crate::uia::forget(self.input);
         crate::drop::refuse(self.input);
         self.frost = Default::default();
+        self.menu_frost = Default::default();
         win::destroy(self.input);
         win::destroy(self.show);
     }

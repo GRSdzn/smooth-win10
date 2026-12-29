@@ -113,6 +113,7 @@ pub enum Cmd {
     Refresh,
     Scan(Device),
     ReadWifi,
+    ReadVpn(Box<dyn FnOnce(crate::vpn::List) + Send>),
     Power(Device, bool, Box<dyn FnOnce() -> bool + Send>),
     Connect { ssid: String, method: Join, password: Option<String>, remember: bool },
     Disconnect(String),
@@ -543,6 +544,7 @@ pub fn start(post: Post<Net>) -> Mail {
                 }
                 Some(Cmd::Scan(device)) => worker.scan(device),
                 Some(Cmd::ReadWifi) => worker.read_wifi(false),
+                Some(Cmd::ReadVpn(reply)) => reply(crate::vpn::read()),
                 Some(Cmd::Power(device, on, allowed)) => {
                     if worker.switching.is_none() {
                         worker.net.issue = None;

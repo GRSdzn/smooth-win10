@@ -124,7 +124,10 @@ pub fn alone() -> bool {
 /// Wait for a process to end, but not for longer than that.
 pub fn ended(pid: u32, time: Duration) -> bool {
     unsafe {
-        let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return true };
+        let p = match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(p) => p,
+            Err(e) => return e.code() == ERROR_INVALID_PARAMETER.to_hresult(),
+        };
         let gone = WaitForSingleObject(p, time.as_millis() as u32) == WAIT_OBJECT_0;
         let _ = CloseHandle(p);
         gone

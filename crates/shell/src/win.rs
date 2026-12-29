@@ -1,5 +1,5 @@
-//! Windows and their messages. A window procedure only writes down what happened; the program
-//! reads it later, so nothing is ever called back in the middle of something else.
+//! Windows and their messages. Queue UI changes for the main loop. Synchronous
+//! geometry requests use a standalone value, never a borrow of the app.
 use smooth_platform::util::{hwnd, id};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -319,8 +319,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_HOTKEY if w.0 as i32 == crate::replacement::SWAP => push(Ev::SwapTaskbar),
             WM_HOTKEY if w.0 as i32 == crate::replacement::EXIT => push(Ev::Call(Call::Quit)),
-            WM_ENDSESSION if host && w.0 != 0 && crate::replacement::active() => {
-                crate::replacement::restore();
+            WM_ENDSESSION if host && w.0 != 0 => {
+                if crate::replacement::active() {
+                    crate::replacement::restore();
+                }
+                push(Ev::Call(Call::Quit));
             }
             WM_GETOBJECT => {
                 if let Some(r) = crate::uia::answer(h, w, l) {
@@ -331,6 +334,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             // ABN_FULLSCREENAPP and friends: look at the windows again.
             STRIP if w.0 as u32 == windows::Win32::UI::Shell::ABN_POSCHANGED => push(Ev::Display),
             STRIP => push(Ev::Shell(4, 0)),
+            // The request buffer belongs to Windows and is valid only for this call.
+            _ if m == shell && shell != 0 && w.0 == HSHELL_GETMINRECT as usize => {
+                return if host { crate::minrect::reply(l) } else { LRESULT(0) };
+            }
             _ if m == shell && shell != 0 => push(Ev::Shell(w.0 as u32, l.0)),
             _ if host && m == explorer && explorer != 0 => push(Ev::Explorer),
             _ if m == call && call != 0 => push(Ev::Call(if w.0 == Call::Quit as usize { Call::Quit } else { Call::Show })),

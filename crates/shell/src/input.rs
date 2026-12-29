@@ -149,6 +149,7 @@ pub(crate) enum FocusTarget {
     CloseApp(String, Arc<[WindowTarget]>),
     Media(smooth_platform::media::Cmd),
     Quick(smooth_core::quick_actions::Edit),
+    Vpn(Arc<smooth_platform::vpn::Profile>),
 }
 impl FocusTarget {
     fn key(act: &Act) -> Option<&str> {
@@ -196,6 +197,7 @@ impl FocusTarget {
             Act::CloseApp(id, targets) => Self::CloseApp(id.clone(), targets.clone()),
             Act::Media(cmd) => Self::Media(*cmd),
             Act::EditQuick(edit) => Self::Quick(*edit),
+            Act::Vpn(p) => Self::Vpn(p.clone()),
             Act::Toggle(what) | Act::Open(what) => Self::Panel(kind, what.clone()),
             _ => {
                 if let Some(id) = Self::key(act) {
@@ -217,6 +219,7 @@ impl FocusTarget {
             Self::Field(old) => matches!(act,Act::Field(f) if old==f),
             Self::Media(cmd) => matches!(act,Act::Media(c) if c==cmd),
             Self::Quick(edit) => matches!(act,Act::EditQuick(current) if current==edit),
+            Self::Vpn(p) => matches!(act,Act::Vpn(current) if current==p),
             Self::End(origin) => matches!(act,Act::ConfirmEnd(request) if std::sync::Arc::ptr_eq(origin,request)),
             Self::CloseApp(id, targets) => matches!(act, Act::CloseApp(next, group) if id == next && targets == group),
             Self::Jump(id, row) => matches!(act,Act::Jump(next,entry) if next==id && std::sync::Arc::ptr_eq(row,entry)),
@@ -364,7 +367,23 @@ impl App {
                 if *button != Button::Left {
                     return;
                 }
-                match (slot, drag.clone()) {
+                // Catalogue tiles keep their normal click and keyboard identity.
+                // Promote a verified launch target only after crossing the drag threshold.
+                let tile = drag.clone().or_else(|| {
+                    if *origin != h
+                        || far <= APP_DRAG
+                        || self.panel() != Some(&What::Start)
+                        || crate::views::start::searching(&self.st)
+                        || self.st.group_editor.is_some()
+                        || !self.screens[n].surface(*slot).is_some_and(|s| s.what == What::Start)
+                    {
+                        return None;
+                    }
+                    let (spot, _) = self.screens[n].spot(*slot, *place)?;
+                    let Act::Launch(id) = &spot.act else { return None };
+                    target.matches(&spot.act, &spot.label, &spot.detail).then(|| id.clone())
+                });
+                match (slot, tile) {
                     (_, Some(key)) if far > APP_DRAG && self.screens[n].surface(*slot).is_some_and(|s| matches!(s.what, What::Start | What::Quick(Quick::Tray) | What::Island(Island::Status))) => {
                         let (slot, place) = (*slot, *place);
                         let start = self.panel() == Some(&What::Start) && self.screens[n].surface(slot).is_some_and(|s| s.what == What::Start);
@@ -804,7 +823,7 @@ impl App {
                         }
                         let act = match (&spot.alt, slot) {
                             (Act::None, _) if self.is_island(n, slot) => Act::Open(What::Menu(Menu::Bar)),
-                            (Act::BackgroundMenu(_) | Act::Toggle(What::Quick(Quick::Tray)), _) if mods.shift => Act::NativeTray,
+                            (Act::BackgroundMenu(_) | Act::Open(What::Menu(Menu::Status(StatusPart::Tray))), _) if mods.shift => Act::NativeTray,
                             (Act::BackgroundMenu(id), _) if mods.shortcut() => Act::Open(What::Menu(Menu::TrayIcon(id.clone()))),
                             (Act::TrayMenu(i), _) if mods.shift => {
                                 let Some(icon) = self.st.tray.get(*i) else { return };
@@ -839,13 +858,16 @@ impl App {
             }
             Grab::Tile { win, key, start, opened_tray, .. } => {
                 self.cancel(Tick::WidgetScroll);
+                if let Some(index) = self.index(win) {
+                    self.screens[index].release_icon(self.motion);
+                }
                 let pins = self.st.start_drag.take();
                 let tray = self.st.tray_drag.take();
                 self.dirty |= topic::VIEW | topic::TRAY;
                 if win == h && button == Button::Left {
                     if start && self.panel() == Some(&What::Start) {
-                        if let Some((_, to)) = pins.filter(|(k, _)| *k == key) {
-                            self.reorder_pins(&key, to);
+                        if let Some((_, Some(to))) = pins.filter(|(k, _)| *k == key) {
+                            self.drop_start_pin(&key, to);
                         }
                     } else if let Some((_, Some(target))) = tray.filter(|(k, _)| *k == key) {
                         let width = self.screens[n].ctx.w;
@@ -915,8 +937,11 @@ impl App {
                 self.shown.cargo = None;
                 self.dirty |= topic::VIEW;
             }
-            Grab::Tile { opened_tray, .. } => {
+            Grab::Tile { win, opened_tray, .. } => {
                 self.cancel(Tick::WidgetScroll);
+                if let Some(index) = self.index(win) {
+                    self.screens[index].release_icon(self.motion);
+                }
                 self.st.start_drag = None;
                 self.st.tray_drag = None;
                 self.dirty |= topic::VIEW | topic::TRAY;
@@ -1015,7 +1040,7 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Slide::Tint => self.set(|c| c.look.tint = 0.3 + 0.65 * v),
-            Slide::ModuleTint(_) | Slide::Blur(_) | Slide::Corners | Slide::HoverZoom => {
+            Slide::ModuleTint(_) | Slide::Blur(_) | Slide::MenuDensity | Slide::MenuBlur | Slide::Corners | Slide::HoverZoom => {
                 let value = s.range().value(v);
                 if s.visual_value(&self.st.cfg) == Some(value) {
                     return;
@@ -1026,11 +1051,13 @@ impl App {
                     Slide::ModuleTint(i) => b.module_glass.entry(*i).or_default().density = Some(value as u8),
                     Slide::Blur(Some(i)) => b.module_glass.entry(*i).or_default().blur = Some(value as u8),
                     Slide::Blur(None) => b.blur = value as u8,
+                    Slide::MenuDensity => b.menu_glass.density = value as u8,
+                    Slide::MenuBlur => b.menu_glass.blur = value as u8,
                     Slide::Corners => b.corner_radius = value as u8,
                     Slide::HoverZoom => b.hover_zoom = (value - 100) as u8,
                     _ => unreachable!(),
                 }
-                if matches!(s, Slide::ModuleTint(_) | Slide::Blur(_)) {
+                if matches!(s, Slide::ModuleTint(_) | Slide::Blur(_) | Slide::MenuDensity | Slide::MenuBlur) {
                     for screen in &self.screens {
                         if screen.slider_glass(&self.st, s).is_err() {
                             self.after(Tick::Restyle, 25);
@@ -1114,29 +1141,49 @@ impl App {
     }
 
     fn drag_tile(&mut self, scroll: bool) {
-        self.cancel(Tick::WidgetScroll);
         let Grab::Tile { win, slot, key, start, .. } = &self.grab else { return };
         let (win, slot, start) = (*win, *slot, *start);
         let Some(n) = self.index(win) else { return self.cancel_widget_drag() };
+        if !scroll {
+            let _ = self.screens[n].drag_icon(&self.st, self.motion, key, start, self.last);
+        }
         let o = &self.screens[n];
         let (x, y) = o.point(self.last.0 - o.m.x, self.last.1 - o.m.y);
         if start {
-            let key = key.clone();
-            let target = |s: &crate::surface::Surface| s.page.start_target(x - s.rect.x, y - s.rect.y);
-            let mut dest = o.surface(slot).and_then(target);
-            if scroll {
-                if let Some((_, by)) = dest.filter(|(_, dy)| *dy != 0.0) {
-                    let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.scroll(cx, &s.what, by));
-                    dest = self.screens[n].surface(slot).and_then(target);
+            use crate::views::start;
+            if self.panel() != Some(&What::Start) || self.st.group_editor.is_some() || start::searching(&self.st) {
+                return self.cancel_widget_drag();
+            }
+            let target = |s: &crate::surface::Surface| s.page.start_target(&self.st, key, x - s.rect.x, y - s.rect.y);
+            let Some(surface) = o.surface(slot).filter(|s| s.what == What::Start) else { return self.cancel_widget_drag() };
+            let (mut dest, mut by) = target(surface);
+            if by != 0. && (scroll || by < -26.) {
+                let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.scroll(cx, &s.what, by));
+                (dest, by) = self.screens[n].surface(slot).map(target).unwrap_or_default();
+            }
+            match &mut self.st.start_drag {
+                Some((_, old)) if *old == dest => {}
+                Some((_, old)) => {
+                    let crosses = old.is_some() != dest.is_some();
+                    *old = dest;
+                    if crosses && !start::visible_pins(&self.st).contains(key) {
+                        self.dirty |= topic::VIEW;
+                    } else {
+                        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.move_pins(cx));
+                    }
+                }
+                None => {
+                    self.st.start_drag = Some((key.clone(), dest));
+                    self.dirty |= topic::VIEW;
                 }
             }
-            if dest.is_some_and(|(_, dy)| dy != 0.0) {
-                self.after(Tick::WidgetScroll, 24);
-            }
-            let next = dest.map(|(i, _)| (key, i));
-            if self.st.start_drag != next {
-                self.st.start_drag = next;
-                self.dirty |= topic::VIEW;
+            if by != 0. {
+                // Keep the first deadline even on a high-rate touchpad.
+                if !self.waiting(Tick::WidgetScroll) {
+                    self.after(Tick::WidgetScroll, 20);
+                }
+            } else {
+                self.cancel(Tick::WidgetScroll);
             }
         } else {
             let bar = o.surface(Slot::Bar(Island::Status)).filter(|s| s.what == What::Island(Island::Status));
@@ -1144,15 +1191,14 @@ impl App {
             let on = bar.is_some_and(|s| s.rect.inset(-4.0, -4.0).contains(x, y));
             let arrow = on && bar.is_some_and(|s| s.page.out.spots.iter().any(|spot| matches!(spot.act, Act::Win10Tray) && spot.r.inset(-2.0, -2.0).contains(x - s.rect.x, y - s.rect.y)));
             let list = o.surface(Slot::Pop).filter(|s| s.what == What::Quick(Quick::Tray) && s.rect.contains(x, y));
-            let footer = list.is_some_and(|s| crate::views::quick::tray_footer(s.rect).contains(x, y));
-            let body = slot == Slot::Bar(Island::Status) && list.is_some_and(|s| s.page.out.body.is_some_and(|(area, _)| area.contains(x - s.rect.x, y - s.rect.y)));
+            let body = slot == Slot::Bar(Island::Status) && list.is_some();
             let destination = bar.and_then(|s| {
                 s.page.out.spots.iter().find_map(|spot| {
                     let other = spot.drag.as_deref()?;
                     (other != key && spot.r.contains(x - s.rect.x, y - s.rect.y)).then_some(other)
                 })
             });
-            let pin = tray_destination(visible, footer || arrow, body, on, destination);
+            let pin = tray_destination(visible, arrow, body, on, destination);
             if self.st.tray_drag.as_ref().is_none_or(|(id, target)| id != key || *target != pin) {
                 self.st.tray_drag = Some((key.clone(), pin));
                 self.dirty |= topic::TRAY;
@@ -1629,14 +1675,6 @@ impl App {
             && self.st.profile_prompt.is_none()
             && !matches!(self.st.transfer.status, crate::preferences::FileStatus::Preview(_));
         if local {
-            if k == VK_F6
-                && !ctrl
-                && !shift
-                && matches!(self.st.field, None | Some(Field::Search | Field::Find))
-                && matches!(self.panel(), Some(What::Start | What::Settings(_) | What::Player | What::Home | What::Quick(Quick::Main)))
-            {
-                return self.window_list(None);
-            }
             if self.st.local_switcher && self.panel() == Some(&What::Switcher) && self.window_list_key(k, ctrl, shift) {
                 return;
             }
@@ -2075,6 +2113,11 @@ impl App {
         };
         match k {
             Key::Win | Key::Search => toggle(self, What::Start),
+            Key::ScreenClip => {
+                if self.smooth_start_active() {
+                    self.open_screen_clip();
+                }
+            }
             Key::Clips => toggle(self, What::Clips),
             Key::Quick => toggle(self, What::Quick(Quick::Main)),
             Key::Tray => {
@@ -2472,6 +2515,18 @@ mod tests {
         assert!(matches!(app_middle(MiddleAction::NewWindow, "id".into(), Arc::from([])), Act::NewWindow(_)));
         assert!(matches!(app_middle(MiddleAction::Windows, "id".into(), one()), Act::Windows(_)));
         assert!(matches!(app_middle(MiddleAction::Close, "id".into(), one()), Act::CloseApp(..)));
+    }
+
+    #[test]
+    fn vpn_button_tracks_the_exact_profile_and_active_session() {
+        use smooth_platform::vpn::{Profile, Status};
+        let action = |id, status| Act::Vpn(Arc::new(Profile { name: "Office".into(), id, shared: false, status }));
+        let click = FocusTarget::new(&action(4, Status::Offline), "Connect", "");
+        assert!(click.matches(&action(4, Status::Offline), "Connect", ""));
+        assert!(!click.matches(&action(5, Status::Offline), "Connect", ""));
+        assert!(!click.matches(&action(4, Status::Online(12)), "Connect", ""));
+        let previous = FocusTarget::new(&action(4, Status::Online(11)), "Disconnect", "");
+        assert!(!previous.matches(&action(4, Status::Online(12)), "Disconnect", ""));
     }
 
     #[test]

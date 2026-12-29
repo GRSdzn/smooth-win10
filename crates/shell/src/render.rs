@@ -97,6 +97,8 @@ fn popover_matrix() -> Result<()> {
         for name in [
             "start",
             "start-group",
+            "start-drag",
+            "start-reorder",
             "start-group-edit",
             "start-group-duplicate",
             "menu-groups",
@@ -120,6 +122,10 @@ fn popover_matrix() -> Result<()> {
             "power-ac",
             "saver",
             "wifi",
+            "wifi-vpn",
+            "wifi-vpn-off",
+            "wifi-vpn-busy",
+            "wifi-vpn-many",
             "wifi-valid",
             "wifi-short",
             "wifi-joining",
@@ -134,6 +140,8 @@ fn popover_matrix() -> Result<()> {
             "hub-many",
             "hub-clearing",
             "hub-custom",
+            "hub-full",
+            "hub-system",
             "hub-empty-actions",
             "menu-action",
             "menu-add-action",
@@ -155,6 +163,12 @@ fn popover_matrix() -> Result<()> {
             "menu-index",
             "menu-note",
             "menu-widget",
+            "menu-status",
+            "menu-blocks",
+            "menu-replace",
+            "menu-options",
+            "menu-no-status",
+            "menu-no-apps",
             "menu-projects",
             "menu-sites",
             "menu-uninstall",
@@ -214,6 +228,12 @@ fn popover_matrix() -> Result<()> {
                         }
                     };
                     inspect(&out, r.w, r.h, "head");
+                    if width > 1000. && name.starts_with("menu-no-") {
+                        assert_eq!(out.spots.iter().any(|s| matches!(s.act, Act::Open(What::Start))), name == "menu-no-apps");
+                        assert_eq!(out.spots.iter().any(|s| matches!(s.act, Act::Win10Tray)), name == "menu-no-status");
+                        assert_eq!(out.spots.iter().any(|s| matches!(s.act, Act::Open(What::Quick(Quick::Volume)))), name == "menu-no-status");
+                        assert_eq!(out.spots.iter().any(|s| matches!(s.act, Act::Open(What::Home))), name == "menu-no-status");
+                    }
                     if st.cfg.bar.window_preview != smooth_core::config::WindowPreview::Live {
                         assert!(out.thumbs.is_empty(), "{name}");
                     }
@@ -246,7 +266,7 @@ fn popover_matrix() -> Result<()> {
                         }
                     }
                     if matches!(name, "menu-action" | "menu-add-action") {
-                        assert!(out.spots.iter().all(|s| matches!(s.act, Act::EditQuick(_))));
+                        assert!(out.spots.iter().all(|s| matches!(s.act, Act::EditQuick(_) | Act::Open(What::Menu(Menu::ReplaceQuick(_))) | Act::QuickEditor)));
                     }
                     if name.starts_with("start-group-") {
                         assert!(out.body.is_none());
@@ -263,12 +283,29 @@ fn popover_matrix() -> Result<()> {
                             p.inner(rect(0., 0., a.w, total), |p| {
                                 let mut ui = Ui::new(p, &st, ctx);
                                 views::body(&mut ui, &w);
+                                preview_start_drop(&mut ui);
                                 content = ui.out;
                             });
                         })?;
                         inspect(&content, a.w, total, "list");
                         if matches!(name, "menu-action" | "menu-add-action") {
-                            assert!(content.spots.iter().all(|s| matches!(s.act, Act::EditQuick(_))));
+                            assert!(content.spots.iter().all(|s| matches!(s.act, Act::EditQuick(_) | Act::Open(What::Menu(Menu::ReplaceQuick(_))) | Act::QuickEditor)));
+                        }
+                        if name.starts_with("wifi-vpn") {
+                            let count = content.spots.iter().filter(|s| matches!(s.act, Act::Vpn(_))).count();
+                            assert_eq!(count, if name == "wifi-vpn-busy" { 0 } else { st.vpn.items.len() });
+                            assert!(out.spots.iter().any(|s| matches!(&s.act,Act::Url(url) if url=="ms-settings:network-vpn")));
+                            if name == "wifi-vpn-off" {
+                                assert!(!content.spots.iter().any(|s| matches!(s.act, Act::Connect(..) | Act::Disconnect(_))));
+                            }
+                            if name == "wifi-vpn-many" {
+                                assert!(total > a.h * 2.);
+                            }
+                        }
+                        if matches!(name, "overflow" | "overflow-drag") {
+                            assert!(content.spots.iter().any(|s| matches!(s.act, Act::Background(_))));
+                            assert!(content.spots.iter().all(|s| s.drag.is_some() && !matches!(s.act, Act::Promoted(_) | Act::PinBackground(_))));
+                            assert!((r.h - a.h - 16.).abs() < 1.);
                         }
                         if matches!(name, "wifi" | "wifi-valid" | "wifi-short") {
                             let form = content.reveal_to.expect("password form");
@@ -278,6 +315,13 @@ fn popover_matrix() -> Result<()> {
                             for spot in &content.spots {
                                 assert!(!spot.label.contains("example data") && !spot.detail.contains("example data"));
                             }
+                        }
+                        if matches!(name, "start-drag" | "start-reorder") {
+                            let shown = views::start::visible_pins(&st);
+                            assert_eq!(shown.len(), 4);
+                            assert_eq!(content.spots.iter().filter_map(|s| s.drag.as_ref()).collect::<Vec<_>>(), shown.iter().collect::<Vec<_>>());
+                            let cols = views::start::columns(&st, a.w);
+                            assert_eq!(views::start::pin_rows(&st, cols), usize::div_ceil(if name == "start-drag" { 5 } else { 4 }, cols));
                         }
                         if name == "start-group" {
                             let shown = views::start::visible_pins(&st);
@@ -329,6 +373,16 @@ fn settings_matrix() -> Result<()> {
             let mut preview = false;
             let mut quick_preview = false;
             st.probe.last = Some(crate::diagnostics::Report::preview());
+            use crate::login::Status;
+            st.login = match width as u32 {
+                320 => Status::Disabled,
+                480 => Status::Other,
+                570 => Status::Unavailable,
+                768 => Status::On,
+                _ => Status::Off,
+            };
+            st.cfg.bar.edge = smooth_core::config::Edge::Bottom;
+            st.cfg.bar.menu_glass.mode = if width >= 480. { smooth_core::config::MenuMode::Custom } else { smooth_core::config::MenuMode::Follow };
             for page in views::settings::pages().chain([Page::Find, Page::Profiles, Page::Home]) {
                 if page == Page::Home {
                     use smooth_core::quick_actions::{Edit, Tile};
@@ -372,7 +426,16 @@ fn settings_matrix() -> Result<()> {
                         if q.w <= 0.0 || q.h <= 0.0 || !q.x.is_finite() || !q.y.is_finite() || q.x < -0.5 || q.y < -0.5 || q.right() > w + 0.5 || q.bottom() > h + 0.5 {
                             failures.push(format!("{lang:?} {width} {page:?} {} {:?} outside {w}x{h}", item.label, q));
                         } else if let Some(other) = out.spots[..n].iter().find(|other| other.r.contains(q.cx(), q.cy()) || q.contains(other.r.cx(), other.r.cy())) {
-                            failures.push(format!("{lang:?} {width} {page:?} {} overlaps {}", item.label, other.label));
+                            // A remove button deliberately sits inside its own tile. Both
+                            // centres must reach the right action in the actual hit test.
+                            if let (Act::EditQuick(smooth_core::quick_actions::Edit::Remove(tile)), Act::Open(What::Menu(Menu::EditQuick(Some(owner))))) = (&item.act, &other.act) {
+                                assert_eq!(tile, owner);
+                                let rows = crate::surface::Rows::for_spots(&out.spots);
+                                assert_eq!(rows.hit(&out.spots, q.cx(), q.cy()), Some(n));
+                                assert!(rows.hit(&out.spots, other.r.cx(), other.r.cy()).is_some_and(|i| std::ptr::eq(&out.spots[i], other)));
+                            } else {
+                                failures.push(format!("{lang:?} {width} {page:?} {} overlaps {}", item.label, other.label));
+                            }
                         }
                     }
                 };
@@ -388,6 +451,23 @@ fn settings_matrix() -> Result<()> {
                         });
                     })?;
                     check(&content, r.w, total);
+                    if page == Page::General {
+                        let switches: Vec<_> = content.spots.iter().filter_map(|s| if let Act::Autostart(on) = s.act { Some(on) } else { None }).collect();
+                        match st.login {
+                            Status::Other | Status::Unavailable => assert!(switches.is_empty()),
+                            _ => assert_eq!(switches, [!st.login.registered()]),
+                        }
+                        let mut sample = st.cfg.clone();
+                        for spot in &content.spots {
+                            if let Act::Set(f) = &spot.act {
+                                if spot.label == tr("Replace the taskbar on launch") {
+                                    f(&mut sample);
+                                }
+                            }
+                        }
+                        assert_ne!(sample.general.replace_on_launch, st.cfg.general.replace_on_launch);
+                        assert_eq!(sample.general.replace_taskbar, st.cfg.general.replace_taskbar);
+                    }
                     if page == Page::Home {
                         use smooth_core::quick_actions::{Edit, Tile};
                         let mut expected = st.cfg.home.quick_actions.clone();
@@ -395,6 +475,8 @@ fn settings_matrix() -> Result<()> {
                             expected.apply(Edit::Move(tile, to));
                         }
                         let mut ordered = vec![];
+                        let mut removals = vec![];
+                        let mut additions = vec![];
                         let mut plus = false;
                         for spot in &content.spots {
                             match spot.act {
@@ -406,13 +488,21 @@ fn settings_matrix() -> Result<()> {
                                         plus = true;
                                     }
                                 }
-                                Act::Wifi(_) | Act::Mute | Act::Bluetooth(_) | Act::Saver(_) | Act::Url(_) => panic!("a live action was exposed in the editor"),
+                                Act::EditQuick(Edit::Remove(t)) => removals.push(t),
+                                Act::EditQuick(Edit::Place(None, t)) => additions.push(t),
+                                Act::Wifi(_) | Act::Mute | Act::Bluetooth(_) | Act::Saver(_) | Act::Url(_) | Act::Projection(_) | Act::OpenActionCentre => {
+                                    panic!("a live action was exposed in the editor")
+                                }
                                 _ => {}
                             }
                         }
                         assert_eq!(ordered, expected.items());
-                        assert_eq!(plus, st.quick_drag.is_some());
-                        if plus {
+                        assert_eq!(removals, ordered);
+                        if ordered.len() < smooth_core::quick_actions::MAX {
+                            assert_eq!(additions, Tile::ALL.into_iter().filter(|t| !ordered.contains(t)).collect::<Vec<_>>());
+                        }
+                        assert_eq!(plus, expected.items().len() < smooth_core::quick_actions::MAX);
+                        if st.quick_drag.is_some() {
                             assert_eq!(ordered[1], Tile::Windows);
                         }
                     }
@@ -426,14 +516,21 @@ fn settings_matrix() -> Result<()> {
                         ("ЗАРЯД ", Page::Bar),
                         ("battery", Page::Bar),
                         ("bateria", Page::Bar),
-                        ("dzwiek", Page::Bar),
+                        ("dzwiek", Page::Keys),
                         ("autohide", Page::Bar),
                         ("автоскрытие", Page::Bar),
                         ("скрытые значки", Page::Bar),
                         ("player", Page::Bar),
-                        ("громкость", Page::Bar),
+                        ("громкость", Page::Keys),
+                        ("прозрачность меню", Page::Look),
+                        ("menu blur", Page::Look),
                         ("gładzik", Page::General),
                         ("скролл", Page::General),
+                        ("автозагрузка", Page::General),
+                        ("автозапуск", Page::General),
+                        ("startup", Page::General),
+                        ("logowanie", Page::General),
+                        ("замена панели", Page::General),
                         ("air focus", Page::Motion),
                         ("размытие", Page::Look),
                         ("rozmycie", Page::Look),
@@ -1015,6 +1112,21 @@ fn check_raster(gfx: &Raster) -> Result<()> {
             {
                 return Err(fail("Incorrect bar bounds"));
             }
+            if let Some((_, r)) = blocks.iter().find(|(i, _)| *i == Island::Status) {
+                let mut out = Out::default();
+                gfx.offscreen((r.w * scale).ceil() as u32, (r.h * scale).ceil() as u32, scale, |p| {
+                    let mut ui = Ui::new(p, &st, ctx);
+                    views::bar::draw(&mut ui, Island::Status);
+                    out = ui.out;
+                })?;
+                let rows = crate::surface::Rows::for_spots(&out.spots);
+                for (i, s) in out.spots.iter().enumerate() {
+                    let a = s.r;
+                    if a.w < 24. || a.right() > r.w + 0.5 || rows.hit(&out.spots, a.cx(), a.cy()) != Some(i) {
+                        return Err(fail("Incorrect compact status button"));
+                    }
+                }
+            }
             paint(gfx, &st, &[], scale, (width, height), None, preview)?;
         }
         check_controls(gfx, &mut st, preview)?;
@@ -1229,9 +1341,9 @@ pub(crate) fn verify_overlay(gfx: &Rc<smooth_compose::Gfx>, monitor: &os::util::
                 match &spot.act {
                     Act::NextInputLanguage => language = true,
                     Act::Win10Tray => actions[0] = true,
-                    Act::Toggle(What::Quick(Quick::Main)) => actions[1] = true,
+                    Act::Toggle(What::Quick(Quick::Wifi)) => actions[1] = matches!(spot.alt, Act::Open(What::Menu(Menu::Status(StatusPart::Network)))),
                     Act::Toggle(What::Home) => actions[2] = true,
-                    Act::Toggle(What::Quick(Quick::Volume)) => actions[3] = matches!(spot.alt, Act::Open(What::Quick(Quick::Sound))),
+                    Act::Toggle(What::Quick(Quick::Volume)) => actions[3] = matches!(spot.alt, Act::Open(What::Menu(Menu::Status(StatusPart::Volume)))),
                     Act::App(id) => {
                         let expected = apps.x + views::bar::dock_span(apps.h, &st.cfg.bar) / 2.0 + (app_buttons as f32 + 1.0) * st.cfg.bar.slot_width();
                         if (r.cx() - expected).abs() > 0.1 || spot.pic.as_ref() != Some(id) {
@@ -1524,14 +1636,19 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Menu(Menu::EditQuick(None))
         }
         "menu-more-actions" => What::Menu(Menu::MoreQuick(4)),
-        "hub-list" | "hub-many" | "hub-clearing" | "hub-custom" | "hub-empty-actions" => {
-            if matches!(name, "hub-custom" | "hub-empty-actions") {
+        "hub-list" | "hub-many" | "hub-clearing" | "hub-custom" | "hub-empty-actions" | "hub-full" | "hub-system" => {
+            if matches!(name, "hub-custom" | "hub-empty-actions" | "hub-full" | "hub-system") {
                 use smooth_core::quick_actions::{Edit, Tile};
                 let actions = &mut st.cfg.home.quick_actions;
                 for tile in Tile::ALL {
                     actions.apply(Edit::Remove(tile));
                 }
-                if name == "hub-custom" {
+                if matches!(name, "hub-full" | "hub-system") {
+                    let start = if name == "hub-system" { Tile::ALL.len() - smooth_core::quick_actions::MAX } else { 0 };
+                    for &tile in Tile::ALL[start..].iter().take(smooth_core::quick_actions::MAX) {
+                        actions.apply(Edit::Place(None, tile));
+                    }
+                } else if name == "hub-custom" {
                     for tile in [Tile::Power, Tile::Quiet, Tile::Mute, Tile::Display, Tile::Calendar, Tile::Networks, Tile::Sound] {
                         actions.apply(Edit::Place(None, tile));
                     }
@@ -1582,6 +1699,20 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "confirm-session" => What::Menu(Menu::ConfirmSession(Session::ShutDown)),
         "confirm-end" => What::Menu(Menu::ConfirmEnd(std::sync::Arc::new(EndRequest { name: "Studio".into(), targets: vec![] }))),
         "menu-widget" => What::Menu(Menu::Block(Island::Cpu)),
+        "menu-replace" => What::Menu(Menu::ReplaceQuick(smooth_core::quick_actions::Tile::Wifi)),
+        "menu-options" => What::Menu(Menu::AppOptions("demo-1".into())),
+        "menu-volume" => What::Menu(Menu::Status(StatusPart::Volume)),
+        "menu-network" => What::Menu(Menu::Status(StatusPart::Network)),
+        "menu-clock" => What::Menu(Menu::Status(StatusPart::Clock)),
+        "menu-overflow" => What::Menu(Menu::Status(StatusPart::Tray)),
+        "menu-status" => {
+            return Some(
+                [StatusPart::Start, StatusPart::Network, StatusPart::Power, StatusPart::Clock, StatusPart::Language, StatusPart::Volume, StatusPart::Weather, StatusPart::Tray]
+                    .map(|p| What::Menu(Menu::Status(p)))
+                    .to_vec(),
+            )
+        }
+        "menu-blocks" => return Some(smooth_core::config::Bar::WIDGETS.into_iter().map(|b| What::Menu(Menu::Block(b))).collect()),
         "menu-note" => {
             pick(st, "notes")?;
             let n = st.notes.first_mut()?;
@@ -1594,6 +1725,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Menu(Menu::AppIndex)
         }
         "menu-panel" => What::Menu(Menu::Bar),
+        "menu-no-apps" | "menu-no-status" => {
+            st.cfg.bar.show_module(if name == "menu-no-apps" { Island::Apps } else { Island::Status }, false);
+            What::Menu(Menu::Bar)
+        }
         "menu-player" => {
             st.code = None;
             st.timer = None;
@@ -1677,6 +1812,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     What::Start
                 }
             }
+        }
+        "start-drag" | "start-reorder" => {
+            st.recent.clear();
+            st.cfg.search.all_apps = true;
+            st.cfg.bar.start_pins = Some(st.apps.iter().take(4).map(|app| app.id.clone()).collect());
+            let i = if name == "start-drag" { 5 } else { 3 };
+            st.start_drag = Some((st.apps[i].id.clone(), Some(1)));
+            What::Start
         }
         "start" => {
             if !smooth_core::i18n::russian() {
@@ -1848,6 +1991,21 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 "tray-quick" => What::Quick(Quick::Main),
                 _ => What::Quick(Quick::Tray),
             }
+        }
+        "wifi-vpn" | "wifi-vpn-off" | "wifi-vpn-busy" | "wifi-vpn-many" => {
+            use os::vpn::{Profile, Status};
+            st.wifi_ask = None;
+            st.net.wifi = Some(name != "wifi-vpn-off");
+            st.vpn.items = vec![Profile { name: "Office".into(), id: 1, shared: false, status: Status::Offline }, Profile { name: "Studio".into(), id: 2, shared: false, status: Status::Online(3) }];
+            if name == "wifi-vpn-busy" {
+                st.vpn_pending = Some(1);
+            }
+            if name == "wifi-vpn-many" {
+                for id in 3..23 {
+                    st.vpn.items.push(Profile { name: format!("Office {id} · Network services"), id, shared: true, status: Status::Offline });
+                }
+            }
+            What::Quick(Quick::Wifi)
         }
         "wifi" => What::Quick(Quick::Wifi),
         "wifi-valid" | "wifi-short" => {
@@ -2130,9 +2288,10 @@ fn agent(title: &str, phase: Phase) -> Agent {
 }
 
 fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32, bar: bool) {
-    let matched = (bar && st.cfg.bar.adaptive_background).then_some(if st.pal.dark { 0x2e2e33 } else { 0xf4f5f7 });
-    let c = crate::material::surface(st, bar, st.cfg.look.tint, matched);
-    if st.cfg.look.glass == smooth_core::config::Glass::Solid || !st.look.transparency {
+    let matched = st.cfg.bar.adaptive_background.then_some(if st.pal.dark { 0x2e2e33 } else { 0xf4f5f7 });
+    let finish = crate::material::finish(st, bar.then_some(Island::Apps));
+    let c = crate::material::surface(st, finish, matched);
+    if finish.glass == smooth_core::config::Glass::Solid {
         p.fill(r, radius, c.solid);
     }
     p.fill(r, radius, c.tint.0);
@@ -2145,6 +2304,36 @@ struct Preview {
     hint: bool,
     hover: bool,
     scroll: u16,
+}
+
+// Flatten the temporary composition layers for software previews and
+// layout checks, without needing a live Start window or capturing input.
+fn preview_start_drop(ui: &mut Ui) {
+    use views::start::{columns, pin_face, projected, visible_pins, TILE};
+    let st = ui.st;
+    let Some((id, Some(to))) = &st.start_drag else {
+        return;
+    };
+    let pins = visible_pins(st);
+    let from = pins.iter().position(|k| k == id);
+    let width = ui.p.area().w;
+    let cols = columns(st, width);
+    let cell = width / cols as f32;
+    let at = |i: usize| rect((i % cols) as f32 * cell, (i / cols) as f32 * TILE, cell, TILE);
+    ui.p.fill(at(*to).inset(5., 4.), 10., st.pal.accent.alpha(0.18));
+    let ctx = ui.ctx;
+    for (i, key) in pins.iter().enumerate() {
+        if let Some(slot) = projected(i, from, Some(*to)) {
+            ui.p.inner(at(slot), |p| pin_face(&mut Ui::new(p, st, ctx), key));
+        }
+    }
+    let tile = crate::ui::TileIcon::new(st, id, at(*to).center(44., 44.).offset(0., -5.));
+    if let Some(b) = &tile.image {
+        ui.p.image_fit(b, tile.frame, 0.94);
+    } else {
+        draw_sprite(ui.p, &st.pal, &crate::ui::Drawn::Window, tile.frame);
+    }
+    st.wanted.borrow_mut().extend(tile.pending);
 }
 
 fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, preview: Preview) -> Out {
@@ -2189,6 +2378,7 @@ fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, preview: Previ
             p.inner(rect(r.x, r.y - offset, r.w, h), |p| {
                 let mut ui = Ui::new(p, st, ctx);
                 views::body(&mut ui, w);
+                preview_start_drop(&mut ui);
                 let o = ui.out;
                 st.wanted.borrow_mut().extend(o.start_icons.into_iter().flat_map(|tile| tile.pending));
                 if let Some((r, q)) = o.ring {

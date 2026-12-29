@@ -189,7 +189,15 @@ fn start_reads_the_current_view_then_one_neighbour_and_drops_the_rest() {
     assert!(cache.next_load().is_none() && cache.available());
 }
 
+struct PinVisual {
+    layer: Layer,
+    slot: usize,
+}
+
 struct Body {
+    // Exists only for the visible rows during a captured Start drag.
+    pin_visuals: BTreeMap<usize, PinVisual>,
+    pin_target: Option<Frame>,
     start_icons: BTreeMap<i32, StartIcons>,
     rows: Rows,
     clip: ContainerVisual,
@@ -227,6 +235,8 @@ impl Body {
         clip.Children()?.InsertAtTop(&thumb)?;
         host.Children()?.InsertAtTop(&clip)?;
         Ok(Body {
+            pin_visuals: BTreeMap::new(),
+            pin_target: None,
             start_icons: BTreeMap::new(),
             rows: Rows::default(),
             clip,
@@ -247,6 +257,9 @@ impl Body {
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
         let start = matches!(w, What::Start);
+        if start && (cx.st.start_drag.is_some() || !self.pin_visuals.is_empty() || self.pin_target.is_some()) {
+            self.move_pins(cx)?;
+        }
         let tile = if start { START_TILE } else { TILE };
         let (from, to) = strip_span(self.total, self.scroll, self.area.h, tile);
         // Most touchpad deltas stay within the tiles already in the compositor.
@@ -353,6 +366,65 @@ impl Body {
         }
         Ok(())
     }
+    // Only displaced tiles receive a spring. The underlying strips keep the
+    // catalogue, keyboard order and hit boxes fixed until the drop commits.
+    fn move_pins(&mut self, cx: &Cx) -> Result<()> {
+        use views::start::{columns, pin_face, projected, visible_pins, TILE};
+        let kids = self.scroller.Children()?;
+        let st = cx.st;
+        let pins = visible_pins(st);
+        let drag = st.start_drag.as_ref().filter(|_| !views::start::searching(st) && st.group_editor.is_none());
+        let from = drag.and_then(|(id, _)| pins.iter().position(|k| k == id));
+        let to = drag.and_then(|(_, to)| *to);
+        let k = cx.scale;
+        let cols = columns(st, self.area.w);
+        let width = self.area.w / cols as f32;
+        let slot = |i: usize| rect((i % cols) as f32 * width, (i / cols) as f32 * TILE, width, TILE);
+        let first = ((self.scroll / TILE) as usize).saturating_sub(1) * cols;
+        let end = (((self.scroll + self.area.h) / TILE).ceil() as usize + 1) * cols;
+        let range = first..end.min(pins.len());
+        self.pin_visuals.retain(|i, item| {
+            let keep = drag.is_some() && range.contains(i) && projected(*i, from, to).is_some();
+            if !keep {
+                let _ = kids.Remove(&item.layer.visual);
+            }
+            keep
+        });
+        if let Some(i) = to {
+            if self.pin_target.is_none() {
+                let frame = Frame::new(cx.gfx, (self.area.w * k, self.total * k), 0., st.pal.accent.alpha(0.18))?;
+                kids.InsertAtTop(&frame.visual)?;
+                self.pin_target = Some(frame);
+            }
+            self.pin_target.as_ref().unwrap().go(px(slot(i).inset(5., 4.), k), 10. * k, cx.motion.follow(), cx.motion.content_in())?;
+        } else if let Some(frame) = self.pin_target.take() {
+            kids.Remove(&frame.visual)?;
+        }
+        if drag.is_none() {
+            return Ok(());
+        }
+        for i in range {
+            let Some(dest) = projected(i, from, to) else { continue };
+            let item = match self.pin_visuals.entry(i) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let layer = cx.gfx.layer()?;
+                    layer.paint(width, TILE, k, |p| pin_face(&mut Ui::new(p, st, cx.ctx), &pins[i]))?;
+                    let p = px(slot(i), k);
+                    layer.visual.SetOffset(Vector3 { X: p.x, Y: p.y, Z: 0. })?;
+                    kids.InsertAtTop(&layer.visual)?;
+                    entry.insert(PinVisual { layer, slot: i })
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            };
+            if item.slot != dest {
+                let p = px(slot(dest), k);
+                glide(&item.layer.visual, p.x, p.y, cx.motion.follow())?;
+                item.slot = dest;
+            }
+        }
+        Ok(())
+    }
+
     // The icon loader replies in batches. A replacement in a different
     // window or a failed lookup must not repaint the entire app catalogue.
     fn update_start_icons(&mut self, cx: &Cx) -> Result<()> {
@@ -1049,12 +1121,28 @@ impl Page {
             None => Ok(()),
         }
     }
-    /// Map the pointer to the row as painted, including the scroll offset.
-    /// No target outside the enabled rows. Edge scrolling is bounded by the
-    /// first/last draggable row, not the end of the entire settings page.
-    pub fn start_target(&self, x: f32, y: f32) -> Option<(usize, f32)> {
-        self.tile_target(x, y, |s| s.drag.is_some())
+    pub fn start_target(&self, st: &State, id: &str, x: f32, y: f32) -> (Option<usize>, f32) {
+        use views::start;
+        let Some(b) = self.body.as_ref() else { return (None, 0.) };
+        let pins = start::visible_pins(st);
+        let cols = start::columns(st, b.area.w);
+        let new = !pins.iter().any(|k| k == id);
+        // Once the insertion row is visible, the whole row accepts the drop.
+        if new && start::pin_rows(st, cols) > pins.len().div_ceil(cols).max(1) {
+            start::drop_slot(b.area, b.scroll, (x, y), cols, pins.len() + 1, false)
+        } else {
+            start::drop_slot(b.area, b.scroll, (x, y), cols, pins.len(), new)
+        }
     }
+
+    pub fn move_pins(&mut self, cx: &Cx) -> Result<()> {
+        if let Some(b) = self.body.as_mut() {
+            b.move_pins(cx)?;
+        }
+        Ok(())
+    }
+
+    /// Map the pointer to the row as painted, including the scroll offset.
     pub fn quick_target(&self, x: f32, y: f32) -> Option<(usize, f32)> {
         use crate::state::{Act, Menu};
         self.tile_target(x, y, |s| matches!(s.act, Act::Open(What::Menu(Menu::EditQuick(Some(_))))))
@@ -1202,22 +1290,39 @@ impl Surface {
         Ok(s)
     }
     fn apply_material(glass: &Glass, cx: &Cx, style: &GlassStyle, what: &What) -> Result<()> {
-        let cfg = &cx.st.cfg;
         if let What::Island(i) = what {
             Self::module_style(glass, cx.st, style, *i)
+        } else if matches!(what, What::Tip(_) | What::Carried(_)) {
+            glass.style(&GlassStyle::new(smooth_compose::Backdrop::Solid, cx.scale), &cx.st.pal)
         } else {
-            // Menus and flyouts do not sample the desktop or other glass.
-            let palette = crate::material::surface(cx.st, false, cfg.look.tint, None);
-            glass.style(&GlassStyle::new(smooth_compose::Backdrop::Solid, cx.scale), &palette)
+            Self::menu_style(glass, cx.st, style, cx.scale)
+        }
+    }
+
+    pub fn menu_style(glass: &Glass, st: &State, style: &GlassStyle, scale: f32) -> Result<()> {
+        use smooth_compose::Backdrop;
+        use smooth_core::config::Glass as Mode;
+        let f = crate::material::finish(st, None);
+        let palette = crate::material::surface(st, f, style.tint_rgb);
+        let background = match f.glass {
+            Mode::Solid => Backdrop::Solid,
+            Mode::Wallpaper => style.backdrop.clone(),
+            Mode::Live if f.blur > 0 && smooth_platform::util::win11() => Backdrop::Live,
+            _ => Backdrop::Clear,
+        };
+        let menu = GlassStyle::new(background, scale);
+        if matches!(menu.backdrop, Backdrop::Live) {
+            glass.style(&menu.with_blur(f.blur), &palette)
+        } else {
+            glass.style(&menu, &palette)
         }
     }
 
     pub fn module_style(glass: &Glass, st: &State, style: &GlassStyle, i: smooth_core::config::Island) -> Result<()> {
-        let cfg = &st.cfg;
-        let density = cfg.bar.tint_for(i, cfg.look.tint);
-        let palette = crate::material::surface(st, true, density, style.tint_rgb);
+        let f = crate::material::finish(st, Some(i));
+        let palette = crate::material::surface(st, f, style.tint_rgb);
         if matches!(style.backdrop, smooth_compose::Backdrop::Live) {
-            glass.style(&style.with_blur(cfg.bar.blur_for(i)), &palette)
+            glass.style(&style.with_blur(f.blur), &palette)
         } else {
             glass.style(style, &palette)
         }

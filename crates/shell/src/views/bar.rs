@@ -13,6 +13,8 @@ use smooth_core::{rect, Rect};
 
 pub const H: f32 = 42.0;
 const SYMBOL: f32 = 16.0;
+// Keep pinned icons, the tray arrow, Wi-Fi and the speaker on one pitch.
+const STATUS_CELL: f32 = 26.;
 pub const PILL_H: f32 = H;
 /// Two insets, sender, dismiss button and at least 64 px for the caption.
 pub const MIN_BANNER: f32 = 152.0;
@@ -297,7 +299,7 @@ fn volume_detail(sound: &smooth_platform::audio::Sound, level: &str) -> String {
 }
 
 fn speaker(spot: &mut Spot, sound: &smooth_platform::audio::Sound, level: &str) {
-    spot.alt = Act::Open(What::Quick(Quick::Sound));
+    spot.alt = Act::Open(What::Menu(Menu::Status(StatusPart::Volume)));
     spot.detail = volume_detail(sound, level);
     spot.tip = Some(format!("{} · {}", spot.label, spot.detail));
 }
@@ -390,10 +392,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             let budget =
                 ctx.w - 2.0 * crate::layout::side_gap(st, ctx) - if st.cfg.bar.module_enabled(Island::Apps) { dock_span(f.h, &st.cfg.bar) + st.cfg.bar.slot_width() + crate::layout::GAP } else { 0.0 };
             let tight = budget < 222.0;
-            let pad = ((f.h - 28.0) * 0.5).max(0.0).min(if tight { 4.0 } else { 7.0 });
+            let pad = ((f.h - STATUS_CELL) * 0.5).max(0.0).min(if tight { 4.0 } else { 6.0 });
             f.gap(pad);
             // Give neighbouring buttons equal gutters on both sides of their symbols.
-            let (outer, inner) = if tight { (3.0, 3.0) } else { (6.0, 5.0) };
+            let (outer, inner) = if tight { (3.0, 3.0) } else { (5.0, (STATUS_CELL - SYMBOL - 2.) / 2.) };
             let narrow = ctx.w < 870.0;
             let tiny = ctx.w < 600.0;
             if let Some(w) = st.weather.as_ref().filter(|_| !narrow) {
@@ -403,24 +405,25 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.gap(5.0);
                     f.text(&temp, 13.0, 600, c.text);
                 }) {
+                    s.alt = Act::Open(What::Menu(Menu::Status(StatusPart::Weather)));
                     s.detail = temp;
                 }
             }
             for key in st.status_tray(ctx.w) {
-                f.add(28.0, |ui, r| super::quick::background_icon(ui, key, r.center(28.0, (r.h - 6.0).min(30.0)), None));
+                f.add(STATUS_CELL, |ui, r| super::quick::background_icon(ui, key, r.center(STATUS_CELL, (r.h - 6.0).min(30.0)), true));
             }
-            f.add(28.0, |ui, r| {
-                let label = tr("Show hidden icons");
+            f.add(STATUS_CELL, |ui, r| {
+                let label = if st.cfg.bar.custom_tray { tr("Hidden icons") } else { tr("Windows tray") };
                 if let Some((_, target)) = &st.tray_drag {
                     ui.p.fill(r.center(26.0, 26.0), 9.0, c.accent.alpha(if target.is_some() { 0.26 } else { 0.10 }));
                 }
                 ui.p.icon(g::UP, r, SYMBOL, c.text);
-                let button = r.center(28.0, (r.h - 6.0).min(30.0));
+                let button = r.center(STATUS_CELL, (r.h - 6.0).min(30.0));
                 let spot = ui.spot(button, label, rounded(ui, button), Act::Win10Tray);
                 spot.tip = Some(label.into());
-                spot.alt = if st.cfg.bar.custom_tray || crate::replacement::active() || crate::win10::checking() { Act::Toggle(What::Quick(Quick::Tray)) } else { Act::NativeTray };
+                spot.alt = Act::Open(What::Menu(Menu::Status(StatusPart::Tray)));
             });
-            if let Some(s) = f.status_button(inner, tr("Quick settings"), Act::Toggle(What::Quick(Quick::Main)), |f| {
+            if let Some(s) = f.status_button(inner, tr("Wi-Fi and VPN"), Act::Toggle(What::Quick(Quick::Wifi)), |f| {
                 if !tiny && !st.in_use.microphone.is_empty() {
                     f.icon(g::MIC, SYMBOL, c.warn);
                     f.gap(7.0);
@@ -445,6 +448,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.icon(net_glyph(st), SYMBOL, if st.net.online { c.text } else { c.dim });
                 }
             }) {
+                s.alt = Act::Open(What::Menu(Menu::Status(StatusPart::Network)));
                 s.detail = if st.net.name.is_empty() { tr("Not connected").into() } else { st.net.name.clone() };
                 s.tip = Some(format!("{} · {}", s.label, s.detail));
             }
@@ -489,6 +493,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                         f.sized(&format!("{}%", b.percent), "100%", 12.5, 400, c.dim);
                     }
                 }) {
+                    s.alt = Act::Open(What::Menu(Menu::Status(StatusPart::Power)));
                     // Exclude the terminal, charging bolt and optional text.
                     let centre = if st.cfg.bar.battery_text == BatteryText::Inside {
                         battery_body(rect(0.0, 0.0, 40.0, 20.0)).cx() + if b.plugged { 13.0 } else { 0.0 }
@@ -503,17 +508,17 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 }
             }
             if st.cfg.bar.show_language && !narrow && !st.input_language.1.is_empty() {
-                f.add(34.0, |ui, r| {
+                f.add(30.0, |ui, r| {
                     let name = &st.input_language.1;
                     ui.p.centered_label(name, r, 12.0, 600, c.text);
                     let area = r.center(r.w, (r.h - 6.0).min(30.0));
                     let spot = ui.spot(area, &format!("{} · {name}", tr("Input language")), rounded(ui, area), Act::NextInputLanguage);
-                    spot.alt = Act::Open(What::Menu(Menu::Bar));
+                    spot.alt = Act::Open(What::Menu(Menu::Status(StatusPart::Language)));
                     spot.tip = Some(tr("Next input language · Win+Space").into());
                 });
             }
             if !tight {
-                f.add(10.0, |ui, r| ui.p.fill(r.center(1.0, 16.0), 0.5, c.line));
+                f.add(8.0, |ui, r| ui.p.fill(r.center(1.0, 16.0), 0.5, c.line));
             }
             let clock = st.clock(minutes(st.now));
             let reference = st.clock(12 * 60);
@@ -521,7 +526,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             if let Some(s) = f.status_button(outer, tr("Home"), Act::Toggle(What::Home), |f| {
                 if !narrow && st.cfg.bar.show_date {
                     f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
-                    f.gap(9.0);
+                    f.gap(6.0);
                 }
                 if stacked {
                     f.add(36.0, |ui, r| {
@@ -537,6 +542,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.sized(&clock, &reference, 13.5, 600, c.text);
                 }
             }) {
+                s.alt = Act::Open(What::Menu(Menu::Status(StatusPart::Clock)));
                 s.detail = smooth_core::i18n::long_date(day) + ", " + &clock;
                 if stacked {
                     s.tip = Some(s.detail.clone());
@@ -765,7 +771,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
         let a = button(r);
         ui.out.sprites.push(Sprite { key: START.into(), r: a.center(icon, icon), draw: Drawn::Mark, magnify: true });
         let s = ui.spot(a, tr("Start"), rounded(ui, a), Act::Toggle(What::Start));
-        s.alt = Act::Open(What::Menu(Menu::Power));
+        s.alt = Act::Open(What::Menu(Menu::Status(StatusPart::Start)));
         // A dock icon moves independently of its hit area. Keep the keyboard
         // focus outline, but don't leave a stationary hover tile behind it.
         s.glow = None;

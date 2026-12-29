@@ -3,11 +3,15 @@
 <p align="center"><a href="README.md">English</a> &nbsp;·&nbsp; <strong>Русский</strong> &nbsp;·&nbsp; <a href="README.pl.md">Polski</a></p>
 
 <p align="center"><strong>Плавающая панель задач для Windows 10.</strong><br>
-Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.3.0-beta.10 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
+Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.3.0-beta.11 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
 
 ![Слева график загрузки процессора, по центру Пуск и приложения, справа индикаторы и часы](docs/images/bar-ru.png)
 
 Smooth Win10 переносит [Smooth от fursonek](https://github.com/fursonek/smooth) на Windows 10. «Пуск» и приложения находятся по центру, часы и звук справа. В новом профиле панель скрывается автоматически. Задержите курсор у нижней границы экрана, чтобы её открыть. Если панель Windows всё ещё на месте, подведите курсор к её верхней границе.
+
+## Новое в beta.11
+
+- Нажмите правой кнопкой на значок у часов или в сетке скрытых значков. Откроется меню самого приложения. Список команд определяет приложение. **Ctrl + правая кнопка** открывает настройки значка в Smooth. **Shift + правая кнопка по стрелке** открывает системный трей Windows.
 
 ## Новое в beta.10
 

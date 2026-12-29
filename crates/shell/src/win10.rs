@@ -432,6 +432,44 @@ enum Gesture {
     Right,
 }
 
+impl Gesture {
+    // A hidden Explorer toolbar never got the physical cursor move over
+    // this item. Establish its hot button before asking for the menu.
+    // Explorer dispatches the application's own versioned notification.
+    // The global mouse position, focus and app-specific commands stay native.
+    fn messages(self) -> &'static [(u32, usize)] {
+        match self {
+            Self::Left => &[(WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)],
+            Self::Double => &[(WM_LBUTTONDBLCLK, 1), (WM_LBUTTONUP, 0)],
+            Self::Right => &[(WM_MOUSEMOVE, 0), (WM_RBUTTONDOWN, 2), (WM_RBUTTONUP, 0)],
+        }
+    }
+
+    fn send(self, mut post: impl FnMut(u32, usize) -> bool) -> bool {
+        self.messages().iter().all(|&(message, keys)| post(message, keys))
+    }
+}
+
+#[test]
+fn native_shortcut_menu_primes_the_exact_item_and_never_activates_it() {
+    let mut trace = Vec::new();
+    assert!(Gesture::Right.send(|msg, flags| {
+        trace.push((msg, flags));
+        true
+    }));
+    assert_eq!(trace, [(WM_MOUSEMOVE, 0), (WM_RBUTTONDOWN, 2), (WM_RBUTTONUP, 0)]);
+    for fail_at in 0..trace.len() {
+        let mut sent = vec![];
+        assert!(!Gesture::Right.send(|m, f| {
+            sent.push((m, f));
+            sent.len() != fail_at + 1
+        }));
+        assert_eq!(sent, trace[..=fail_at]);
+    }
+    assert_eq!(Gesture::Left.messages(), [(WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)]);
+    assert_eq!(Gesture::Double.messages(), [(WM_LBUTTONDBLCLK, 1), (WM_LBUTTONUP, 0)]);
+}
+
 impl Button {
     // At sign-in the hidden Explorer toolbar can be 0×0 until the first
     // native open. Never synthesize a click outside an empty client area.
@@ -492,16 +530,11 @@ impl Button {
                 return client.right == 0 && client.bottom == 0 && gesture == Gesture::Left && self.collapsed_default(permit, h);
             }
             let point = LPARAM((p.x | (p.y << 16)) as isize);
-            let (down, up, button) = match gesture {
-                Gesture::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, 1),
-                Gesture::Double => (WM_LBUTTONDBLCLK, WM_LBUTTONUP, 1),
-                Gesture::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, 2),
-            };
             if !permit.active() {
                 return false;
             }
             let _ = AllowSetForegroundWindow(self.owner);
-            PostMessageW(Some(h), down, WPARAM(button), point).is_ok() && PostMessageW(Some(h), up, WPARAM(0), point).is_ok()
+            gesture.send(|message, flags| PostMessageW(Some(h), message, WPARAM(flags), point).is_ok())
         }
     }
 }
@@ -526,6 +559,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 static TRAY_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+const TRAY_ACTION_LIMIT: Duration = Duration::from_secs(1);
+
+#[test]
+fn third_party_menus_hold_the_bar_below_them_only_during_handoff() {
+    let mut clicks = TrayClicks::default();
+    assert!(!clicks.opening_menu());
+    clicks.menu_requested = Some(Instant::now());
+    assert!(clicks.opening_menu());
+    clicks.menu_requested = Some(Instant::now() - TRAY_ACTION_LIMIT);
+    assert!(!clicks.opening_menu());
+    assert!(clicks.menu_requested.is_none());
+}
 
 type Focus = (isize, u32);
 fn focus(window: isize) -> Focus {
@@ -546,13 +591,26 @@ pub struct TrayClicks {
     pending: std::sync::Arc<std::sync::Mutex<Option<TrayRequest>>>,
     wake: Option<std::sync::mpsc::SyncSender<()>>,
     previous: Option<(TrayAction, (u64, u64))>,
+    menu_requested: Option<Instant>,
 }
 
 impl TrayClicks {
     pub fn capture(&mut self, right: bool, double: bool, before: isize, icon: &BackgroundIcon) -> TrayAction {
         let mut action = TrayAction::capture(right, double, before);
+        self.menu_requested = right.then_some(action.at);
         action.paired = self.pair(action, icon, smooth_platform::tray::double_click_time());
         action
+    }
+
+    // Explorer and third-party popups may activate different windows.
+    // Do not immediately raise our topmost bar over the resulting menu.
+    // Check on activation only, without scheduling a timer or watching apps.
+    pub fn opening_menu(&mut self) -> bool {
+        if self.menu_requested.is_some_and(|at| at.elapsed() < TRAY_ACTION_LIMIT) {
+            return true;
+        }
+        self.menu_requested = None;
+        false
     }
 
     fn pair(&mut self, action: TrayAction, icon: &BackgroundIcon, interval: Duration) -> bool {
@@ -603,6 +661,7 @@ impl TrayClicks {
     }
 
     pub fn cancel(&mut self) {
+        self.menu_requested = None;
         self.previous = None;
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
         TRAY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -707,7 +766,7 @@ impl TrayAction {
     fn invoke(self, permit: &TrayPermit, wanted: &BackgroundIcon, exe: Option<&str>, last: &mut Option<Press>) -> bool {
         use smooth_platform::wins;
         let mut action = self;
-        let mut current = || permit.active() && action.at.elapsed() < Duration::from_secs(1) && action.current(TRAY_SEQUENCE.load(Ordering::Relaxed), focus(wins::foreground()));
+        let mut current = || permit.active() && action.at.elapsed() < TRAY_ACTION_LIMIT && action.current(TRAY_SEQUENCE.load(Ordering::Relaxed), focus(wins::foreground()));
         if !current() {
             return true;
         }

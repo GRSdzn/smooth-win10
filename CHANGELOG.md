@@ -1,5 +1,12 @@
 # Smooth Win10 changes
 
+## 0.3.0-beta.11
+
+29 December 2026 · Windows 10 x64
+
+- Right-clicks on visible and hidden tray icons now reach the verified button in Explorer with the correct pointer position. Each app supplies its own menu.
+- Let the native popup appear above the bar. Ctrl + right-click still opens the Smooth controls for that icon.
+
 ## 0.3.0-beta.10
 
 29 December 2026 · Windows 10 x64

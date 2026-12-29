@@ -3,11 +3,15 @@
 <p align="center"><a href="README.md">English</a> &nbsp;·&nbsp; <a href="README.ru.md">Русский</a> &nbsp;·&nbsp; <strong>Polski</strong></p>
 
 <p align="center"><strong>Pływający pasek zadań z widokiem na tapetę pulpitu.</strong><br>
-Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.3.0-beta.10 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
+Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.3.0-beta.11 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
 
 ![Po lewej wykres obciążenia procesora, na środku Start i aplikacje, po prawej wskaźniki i zegar](docs/images/bar-pl.png)
 
 Smooth Win10 to wersja [Smooth autorstwa fursonek](https://github.com/fursonek/smooth) dla Windows 10. Menu Start i aplikacje znajdują się na środku, a zegar i głośność po prawej. Nowy profil automatycznie chowa pasek. Zatrzymaj wskaźnik przy dolnej krawędzi, aby go wysunąć. Jeśli pasek Windows jest widoczny, zatrzymaj wskaźnik tuż nad nim.
+
+## Nowości w beta.11
+
+- Kliknij prawym przyciskiem ikonę obok zegara lub w siatce ukrytych ikon, aby otworzyć menu danej aplikacji. Polecenia zależą od aplikacji. **Ctrl + prawy przycisk** otwiera opcje ikony w Smooth. **Shift + prawy przycisk na strzałce** pokazuje zasobnik systemu Windows.
 
 ## Nowości w beta.10
 

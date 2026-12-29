@@ -79,6 +79,48 @@ fn start_catalogue() -> Result<()> {
     assert_eq!(targets.symmetric_difference(&images).count(), 0);
     Ok(())
 }
+/// An ordinary shortcut with no jump list must keep the same bounds
+/// and hit targets while the asynchronous shell query completes.
+#[test]
+#[ignore = "Software-only Start and bar context menus; process-wide language"]
+fn empty_jump_menu() -> Result<()> {
+    unsafe {
+        RoInitialize(RO_INIT_SINGLETHREADED)?;
+    }
+    let gfx = Raster::software()?;
+    let mut cases = 0;
+    for lang in [smooth_core::config::Lang::Ru, smooth_core::config::Lang::En, smooth_core::config::Lang::Pl] {
+        crate::app::select_language(lang, false);
+        let mut st = demo(true, None, None);
+        for menu in [Menu::StartApp("Notes".into()), Menu::App("Notes".into())] {
+            let what = What::Menu(menu);
+            for (w, h, scale) in [(320., 440., 1.), (768., 512., 1.25), (1706., 1066., 1.5), (1920., 1080., 2.)] {
+                let mut ctx = Ctx { strip: None, apps: 0, monitor: 1, w, h };
+                layout::islands(&st, &gfx.shared, &mut ctx, None);
+                let frame = |st: &State| -> Result<_> {
+                    let r = layout::at(st, ctx, w - 20., h - 20., views::size(st, &gfx.shared, ctx, &what));
+                    let mut out = Out::default();
+                    gfx.offscreen((r.w * scale).ceil() as u32, (r.h * scale).ceil() as u32, scale, |p| {
+                        let mut ui = Ui::new(p, st, ctx);
+                        views::draw(&mut ui, &what);
+                        out = ui.out;
+                    })?;
+                    Ok((r, out.spots.into_iter().map(|spot| (spot.label, spot.r)).collect::<Vec<_>>(), out.body))
+                };
+                st.jumps = None;
+                let standard = frame(&st)?;
+                let request = Arc::new(os::jump::Request::new("Notes", "", r"D:\Example\Notes.exe").unwrap());
+                st.jumps = Some(JumpList { id: "Notes".into(), request: request.clone(), rows: vec![], loading: true });
+                assert_eq!(frame(&st)?, standard);
+                assert!(st.jumps.as_mut().unwrap().accept(&Arc::downgrade(&request), vec![]));
+                assert_eq!(frame(&st)?, standard);
+                cases += 1;
+            }
+        }
+    }
+    eprintln!("Stable shortcut menus: {cases}");
+    Ok(())
+}
 
 /// No shell activation or desktop capture. Check the clickable areas after
 /// the same shrinking and positioning rules used in the live popover.

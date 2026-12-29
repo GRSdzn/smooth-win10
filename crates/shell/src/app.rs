@@ -1928,9 +1928,10 @@ impl App {
             }
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
-            Msg::TrayUnavailable(permit) => {
-                if permit.active() {
-                    self.say("Smooth Win10", tr("Use the Windows tray for this icon."));
+            Msg::TrayUnavailable(permit, action) => {
+                if permit.active() && action.relevant() {
+                    self.after(Tick::Promoted, 0);
+                    self.say("Smooth Win10", tr("This tray icon is temporarily unavailable. Try again."));
                 }
             }
             Msg::Promoted(permit, mut icons) => {
@@ -2069,7 +2070,9 @@ impl App {
                 self.dirty |= topic::APPS | topic::SEARCH;
             }
             Msg::Jumps(token, rows) => {
-                if st.jumps.as_mut().is_some_and(|j| j.accept(&token, rows)) {
+                // An empty reply leaves the commands and hit targets intact.
+                let has_entries = !rows.is_empty();
+                if st.jumps.as_mut().is_some_and(|j| j.accept(&token, rows)) && has_entries {
                     self.dirty |= topic::VIEW;
                 }
             }

@@ -750,7 +750,8 @@ impl App {
                 let right = matches!(a, Act::BackgroundMenu(_));
                 let Some(icon) = self.st.background.iter().find(|x| x.layout_key() == key).cloned() else { return };
                 let double = matches!(a, Act::DoubleBackground(_)) || !right && self.st.cfg.bar.tray_double.contains(&icon.key);
-                let action = self.tray_clicks.capture(right, double, self.before(), &icon);
+                let mut action = self.tray_clicks.capture(right, double, self.before(), &icon);
+                action.source(self.screen(at.monitor), at, &icon, &self.st.background);
                 if !right && !double && icon.app.is_none() && crate::win10::bluetooth_icon(&icon.name) {
                     self.open(What::Quick(Quick::Bluetooth), Some(at.monitor), None);
                     return;

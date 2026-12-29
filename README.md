@@ -3,11 +3,16 @@
 <p align="center"><strong>English</strong> &nbsp;·&nbsp; <a href="README.ru.md">Русский</a> &nbsp;·&nbsp; <a href="README.pl.md">Polski</a></p>
 
 <p align="center"><strong>A floating taskbar that leaves your wallpaper in view.</strong><br>
-Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.3.0-beta.11 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
+Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.3.0-beta.12 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
 
 ![CPU graph on the left, Start and running apps in the centre, status and clock on the right](docs/images/bar-en.png)
 
 Smooth Win10 brings [fursonek’s Smooth](https://github.com/fursonek/smooth) to Windows 10. Start and your apps sit in the centre, with sound and the clock on the right. New profiles hide the bar automatically. Pause at the bottom edge to reveal it. If the Windows taskbar is still visible, pause just above it.
+
+## New in beta.12
+
+- Smooth places recognized tray menus next to the clicked icon. Each app still provides its commands. Changes to unread counts no longer invalidate an unambiguous click.
+- In Start and on the bar, shortcuts without a jump list open at their final menu size.
 
 ## New in beta.11
 

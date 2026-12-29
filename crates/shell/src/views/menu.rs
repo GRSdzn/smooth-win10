@@ -514,9 +514,8 @@ fn metrics(st: &State, ctx: Ctx, menu: &Menu, commands: &[Option<Item>]) -> Meas
                 }
                 list_height += LINK;
             }
-            if list.loading {
-                list_height = LINK;
-            }
+            // The async request itself has no geometry. Only real links
+            // get a header, separator and wider column.
         }
     }
     let links = if list_height > 0.0 { list_height + GAP } else { 0.0 };
@@ -640,9 +639,6 @@ pub fn body(ui: &mut Ui, m: &Menu) {
         a.w -= 9.0;
     }
     if let Some(list) = ui.st.jumps.as_ref().filter(|list| list.id == *id) {
-        if list.loading {
-            ui.text(tr("Getting shortcuts…"), a.cut_top(LINK).inset(11.0, 0.0), 12.5, 400, ui.c.dim);
-        }
         let mut rows = list.rows.as_slice();
         while let Some(first) = rows.first() {
             if first.section == Section::Tasks {

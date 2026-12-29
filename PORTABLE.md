@@ -1,10 +1,15 @@
-# Smooth Win10 · 0.3.0-beta.11
+# Smooth Win10 · 0.3.0-beta.12
 
 Windows 10 x64 · [Project](https://github.com/GRSdzn/smooth-win10) · [Original Smooth](https://github.com/fursonek/smooth/tree/v0.5.0) · [GPL-3.0-only](LICENSE)
 
 ## English
 
 Extract the ZIP to a writable folder and run **SmoothWin10.exe** with your normal user account. A new profile in this unsigned beta starts alongside Windows. Right-click the bar and choose **Настройки → Общие → Язык → English** to switch languages.
+
+### New in beta.12
+
+- Smooth places recognized tray menus next to the clicked icon. Each app still provides its commands. Changes to unread counts no longer invalidate an unambiguous click.
+- In Start and on the bar, shortcuts without a jump list open at their final menu size.
 
 ### New in beta.11
 
@@ -119,6 +124,11 @@ Close Smooth before moving or updating it. Keep the adjacent `.data` folder for 
 
 Распакуйте ZIP в папку с правом записи и запустите **SmoothWin10.exe** без повышения прав. У этой бета-версии нет цифровой подписи. В новом профиле панель Windows остаётся на месте. Язык меняется в **Настройки → Общие → Язык**.
 
+### Новое в beta.12
+
+- Smooth размещает распознанные меню трея рядом с нажатым значком. Состав команд по-прежнему определяет приложение. Если значок однозначно определён, смена счётчика непрочитанных больше не мешает клику.
+- Меню ярлыков без списка переходов сразу открывается в нужном размере и в «Пуске», и на панели.
+
 ### Новое в beta.11
 
 - Нажмите правой кнопкой на значок у часов или в сетке скрытых значков. Откроется меню самого приложения. Список команд определяет приложение. **Ctrl + правая кнопка** открывает настройки значка в Smooth. **Shift + правая кнопка по стрелке** открывает системный трей Windows.
@@ -231,6 +241,11 @@ Smooth скрывает основную панель Windows после пер�
 ## Polski
 
 Rozpakuj ZIP do folderu z prawem zapisu i uruchom **SmoothWin10.exe** bez uprawnień administratora. Ta wersja beta nie ma podpisu cyfrowego. W nowym profilu pasek Windows pozostanie widoczny. Kliknij pasek prawym przyciskiem myszy i wybierz **Настройки → Общие → Язык → Polski**.
+
+### Nowości w beta.12
+
+- Smooth umieszcza rozpoznane menu zasobnika obok klikniętej ikony. Polecenia nadal pochodzą z aplikacji. Jeśli ikona jest jednoznaczna, zmiana licznika nieprzeczytanych wiadomości nie zakłóca kliknięcia.
+- W menu Start i na pasku skróty bez listy szybkiego dostępu od razu otwierają menu w docelowym rozmiarze.
 
 ### Nowości w beta.11
 

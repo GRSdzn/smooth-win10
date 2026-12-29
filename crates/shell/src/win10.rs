@@ -10,6 +10,9 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[path = "tray_popup.rs"]
+mod tray_popup;
+
 pub struct Overflow {
     explorer: u32,
     bounds: RECT,
@@ -505,31 +508,32 @@ impl Button {
         }
     }
 
-    fn send(self, permit: &TrayPermit, gesture: Gesture) -> bool {
+    // The accessible rectangle is in physical screen pixels. Check the
+    // conversion even when the Explorer toolbar itself is hidden.
+    fn client_point(self, h: HWND) -> Option<(i32, i32, RECT)> {
         use windows::Win32::Foundation::POINT;
         use windows::Win32::Graphics::Gdi::ScreenToClient;
-        let h = HWND(self.toolbar as _);
         let mut p = POINT { x: self.x, y: self.y };
         let mut client = RECT::default();
         unsafe {
-            if !permit.active()
-                || checking()
-                || !tray_owner(self.owner)
-                || !belongs(h, self.owner)
-                || GetDlgCtrlID(h) != 1504
-                || !ScreenToClient(h, &mut p).as_bool()
-                || GetClientRect(h, &mut client).is_err()
-                || p.x < 0
-                || p.y < 0
-                || p.x > 32767
-                || p.y > 32767
-            {
+            if !ScreenToClient(h, &mut p).as_bool() || GetClientRect(h, &mut client).is_err() || !(0..=32767).contains(&p.x) || !(0..=32767).contains(&p.y) {
+                return None;
+            }
+        }
+        Some((p.x, p.y, client))
+    }
+
+    fn send(self, permit: &TrayPermit, gesture: Gesture) -> bool {
+        let h = HWND(self.toolbar as _);
+        unsafe {
+            if !permit.active() || checking() || !tray_owner(self.owner) || !belongs(h, self.owner) || GetDlgCtrlID(h) != 1504 {
                 return false;
             }
-            if p.x >= client.right || p.y >= client.bottom {
+            let Some((x, y, client)) = self.client_point(h) else { return false };
+            if x >= client.right || y >= client.bottom {
                 return client.right == 0 && client.bottom == 0 && gesture == Gesture::Left && self.collapsed_default(permit, h);
             }
-            let point = LPARAM((p.x | (p.y << 16)) as isize);
+            let point = LPARAM((x | (y << 16)) as isize);
             if !permit.active() {
                 return false;
             }
@@ -539,20 +543,55 @@ impl Button {
     }
 }
 
-fn locate(permit: &TrayPermit, wanted: &BackgroundIcon) -> Option<Button> {
+fn counter_base(name: &str) -> &str {
+    // Drop a final unread count only. Status words, account names and
+    // digits in a product name must still distinguish different buttons.
+    if let Some((base, count)) = name.strip_suffix(')').and_then(|s| s.rsplit_once(" (")) {
+        if !base.is_empty() && !count.is_empty() && count.bytes().all(|c| c.is_ascii_digit()) {
+            return base;
+        }
+    }
+    name
+}
+
+fn unique_button<'a>(icons: &'a [BackgroundIcon], wanted: &BackgroundIcon) -> Option<&'a BackgroundIcon> {
+    let group = wanted.key.rsplit_once(':')?.0;
+    let mut same = icons.iter().filter(|i| i.key.rsplit_once(':').is_some_and(|(key, _)| key == group));
+    let found = same.next()?;
+    (same.next().is_none() && found.key == wanted.key && counter_base(&found.name) == counter_base(&wanted.name)).then_some(found)
+}
+
+fn exact_button(permit: &TrayPermit, wanted: &BackgroundIcon) -> Option<Button> {
     let mut button = None;
-    let confirmed = visit_background(permit, wanted.primary(), |b, icon| {
+    let confirmed = enumerate_buttons(permit, wanted.primary(), |b, icon| {
         if icon.key != wanted.key || icon.name != wanted.name {
             return false;
         }
         button = Some(b);
         true
     });
-    if confirmed {
-        button
-    } else {
-        None
+    confirmed.then_some(button).flatten()
+}
+
+fn locate(permit: &TrayPermit, wanted: &BackgroundIcon, unique: bool) -> Option<Button> {
+    if let Some(button) = exact_button(permit, wanted) {
+        return Some(button);
     }
+    if !permit.active() {
+        return None;
+    }
+    // A counter can change between the last tray refresh and mouse-up.
+    // Retry lookup, never delivery. Require a unique match in BOTH snapshots
+    // and revalidate the fresh caption, bounds and owner before posting.
+    if !unique {
+        return exact_button(permit, wanted);
+    }
+    let mut icons = Vec::new();
+    enumerate_buttons(permit, wanted.primary(), |_, icon| {
+        icons.push(icon);
+        false
+    });
+    exact_button(permit, unique_button(&icons, wanted)?)
 }
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -643,7 +682,7 @@ impl TrayClicks {
                     let request = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
                     let Some(TrayRequest { action, permit, icon, exe }) = request else { continue };
                     if !action.invoke(&permit, &icon, exe.as_deref(), &mut last) {
-                        link.send(crate::jobs::Msg::TrayUnavailable(permit));
+                        link.send(crate::jobs::Msg::TrayUnavailable(permit, action));
                     }
                 }
             });
@@ -655,7 +694,7 @@ impl TrayClicks {
         if let Some(Err(TrySendError::Disconnected(()))) = self.wake.as_ref().map(|w| w.try_send(())) {
             self.wake = None;
             if let Some(request) = slot.take() {
-                link.send(crate::jobs::Msg::TrayUnavailable(request.permit));
+                link.send(crate::jobs::Msg::TrayUnavailable(request.permit, request.action));
             }
         }
     }
@@ -670,6 +709,8 @@ impl TrayClicks {
 
 #[derive(Clone, Copy)]
 pub struct TrayAction {
+    anchor: Option<tray_popup::Anchor>,
+    unique: bool,
     paired: bool,
     gesture: Gesture,
     sequence: usize,
@@ -718,7 +759,18 @@ impl TrayAction {
         } else {
             Gesture::Left
         };
-        Self { gesture, sequence, at: Instant::now(), foreground, before, paired: false }
+        Self { gesture, sequence, at: Instant::now(), foreground, before, paired: false, anchor: None, unique: false }
+    }
+
+    pub fn source(&mut self, screen: Option<&crate::overlay::Overlay>, at: crate::acts::At, icon: &BackgroundIcon, icons: &[BackgroundIcon]) {
+        self.unique = unique_button(icons, icon).is_some();
+        if self.gesture == Gesture::Right {
+            self.anchor = screen.map(|s| tray_popup::Anchor::from_icon(s, at, icon.layout_key()));
+        }
+    }
+
+    pub fn relevant(mut self) -> bool {
+        self.at.elapsed() < TRAY_ACTION_LIMIT && self.current(TRAY_SEQUENCE.load(Ordering::Relaxed), focus(smooth_platform::wins::foreground()))
     }
 
     fn current(&mut self, sequence: usize, foreground: Focus) -> bool {
@@ -765,6 +817,9 @@ impl TrayAction {
     /// Explorer can dispatch clicks, never launch or focus by tooltip.
     fn invoke(self, permit: &TrayPermit, wanted: &BackgroundIcon, exe: Option<&str>, last: &mut Option<Press>) -> bool {
         use smooth_platform::wins;
+        if checking() {
+            return true;
+        }
         let mut action = self;
         let mut current = || permit.active() && action.at.elapsed() < TRAY_ACTION_LIMIT && action.current(TRAY_SEQUENCE.load(Ordering::Relaxed), focus(wins::foreground()));
         if !current() {
@@ -779,8 +834,17 @@ impl TrayAction {
         dispatch(
             gesture,
             current,
-            || locate(permit, wanted),
-            |b, g| self.post(permit, b, g, last),
+            || locate(permit, wanted, self.unique),
+            |b, g| {
+                let popup = self.anchor.and_then(|anchor| anchor.prepare(exe, &wanted.name));
+                let delivered = self.post(permit, b, g, last);
+                if matches!(delivered, Delivery::Complete) {
+                    if let Some(popup) = popup {
+                        popup.position(b, || permit.active() && self.sequence == TRAY_SEQUENCE.load(Ordering::Relaxed));
+                    }
+                }
+                delivered
+            },
             || {
                 let Some(w) = window else { return false };
                 let delay = smooth_platform::tray::double_click_time() / 3;
@@ -891,20 +955,37 @@ fn enumerate_buttons(permit: &TrayPermit, primary: bool, mut visit: impl FnMut(B
 #[ignore = "reads the current Explorer toolbars without invoking any action"]
 fn native_background_inventory() {
     unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) }.ok().unwrap();
+    use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let session = TraySession::default();
     let permit = session.permit();
     for primary in [false, true] {
+        let mut inventory = Vec::new();
         let mut keys = std::collections::HashSet::new();
         let mut radios = 0;
         enumerate_buttons(&permit, primary, |b, i| {
             assert!(b.index > 0 && b.owner != 0);
+            inventory.push(i.clone());
             assert!(keys.insert(i.key));
             radios += usize::from(bluetooth_icon(&i.name));
             false
         });
-        eprintln!("Windows tray primary={primary} retained={} bluetooth={radios}", keys.len());
+        let mut ready = 0;
+        for i in &inventory {
+            let b = locate(&permit, i, unique_button(&inventory, i).is_some()).expect("resolve the current Explorer item");
+            let (x, y, c) = b.client_point(HWND(b.toolbar as _)).expect("MSAA to client coordinates");
+            if x < c.right && y < c.bottom {
+                ready += 1;
+            } else {
+                assert!(!primary && c.right == 0 && c.bottom == 0);
+            }
+        }
+        eprintln!("Windows tray primary={primary} retained={} bluetooth={radios} verified={ready}", keys.len());
     }
-    unsafe { windows::Win32::System::Com::CoUninitialize() };
+    unsafe {
+        SetThreadDpiAwarenessContext(previous);
+        windows::Win32::System::Com::CoUninitialize()
+    };
 }
 
 pub fn resolve_icons(st: &crate::state::State, icons: &mut [BackgroundIcon]) -> Vec<String> {
@@ -1160,7 +1241,7 @@ mod tests {
     }
 
     fn action() -> TrayAction {
-        TrayAction { paired: false, gesture: Gesture::Left, sequence: 7, at: Instant::now(), foreground: (10, 11), before: Some((20, 22)) }
+        TrayAction { anchor: None, unique: false, paired: false, gesture: Gesture::Left, sequence: 7, at: Instant::now(), foreground: (10, 11), before: Some((20, 22)) }
     }
 
     #[test]
@@ -1259,6 +1340,19 @@ mod tests {
         c.general.smooth_start = false;
         settings(&mut c);
         assert!(!c.general.smooth_start);
+    }
+    #[test]
+    fn a_changed_unread_count_needs_one_matching_physical_icon() {
+        let make = |name: &str, n, primary| BackgroundIcon { key: icon_key("Chat Desktop", n, primary), name: name.into(), app: None };
+        let wanted = make("Chat Desktop (47)", 0, true);
+        for fresh in ["Chat Desktop (48)", "Chat Desktop"] {
+            assert!(unique_button(&[make(fresh, 0, true)], &wanted).is_some());
+        }
+        for different in ["Chat Desktop (work)", "Chat Desktop (47a)", "Chat 2", "Chat Desktop ()", "Chat Desktop (47) (1)"] {
+            assert!(unique_button(&[make(different, 0, true)], &wanted).is_none());
+        }
+        assert!(unique_button(&[make("Chat Desktop", 0, false)], &wanted).is_none());
+        assert!(unique_button(&[wanted.clone(), make("Chat Desktop (work)", 1, true)], &wanted).is_none());
     }
     #[test]
     fn tray_labels_and_native_buttons_stay_distinct() {

@@ -19,6 +19,8 @@ A normal launch keeps the Windows taskbar visible. The executable stores setting
 ## Desktop checks
 
 - Check Start with and without a search query. Try a short screen and long application names. Confirm that the clock, tray control and Start remain reachable.
+- Right-click an app with an empty jump list in Start. Confirm that the menu bounds and button positions stay fixed when the shell replies. Repeat with a populated list and verify the app's commands.
+- Compare a tray icon next to the clock with one in the hidden grid. For a recognized popup, check the alignment above the icon, display edges and the active area of each row. Dismiss without executing a command. Repeat with a changing unread count.
 - Test Russian, English and Polish. The label dictionaries are in `crates/core/src`.
 - Check hover and selection with motion disabled. The whole bar should stay still.
 - Run `--check-graphics` for the CPU-rendered control checks. This uses WARP. Desktop composition and driver behaviour require separate tests on an isolated Windows session. Run `--check-replacement` to check the taskbar position without changing its visibility. Exit code 3 means the current desktop layout is unsuitable.
@@ -37,6 +39,7 @@ Run each language matrix in a separate process. The tests use demo data and Wind
 ```powershell
 cargo test --locked -p smooth-shell --bin smooth -- --exact render::settings_matrix --ignored --nocapture --test-threads=1
 cargo test --locked -p smooth-shell --bin smooth -- --exact render::popover_matrix --ignored --nocapture --test-threads=1
+cargo test --locked -p smooth-shell --bin smooth -- --exact render::empty_jump_menu --ignored --nocapture --test-threads=1
 cargo test --locked -p smooth-shell --bin smooth -- --exact render::raster_controls --ignored --nocapture --test-threads=1
 cargo test --locked -p smooth-shell --bin smooth -- --exact render::strip_parity --ignored --nocapture --test-threads=1
 cargo test --locked -p smooth-shell --bin smooth -- --exact render::start_workload --ignored --nocapture --test-threads=1
@@ -54,6 +57,14 @@ The workload records query and strip preparation times on 600 synthetic apps. Th
 
 For a longer test, set `$env:SMOOTH_TEST_PREVIEW_BATCHES = '3'` in the test shell. Each batch adds 1,200 transitions, up to five batches. Compare memory at equivalent points after a batch and after the idle cleanup. The last sample also releases the test renderer. These numbers include test infrastructure and exclude DWM thumbnails. End-to-end input latency also includes event delivery, composition and scanout. See [performance tests](docs/OPTIMIZATION.ru.md) for the measurement protocol.
 
+### Tray button inventory
+
+On a Windows 10 desktop, this read-only check resolves the current Explorer buttons and converts their accessible bounds to client coordinates. It does not open menus or save icon labels.
+
+```powershell
+cargo test --locked -p smooth-shell --bin smooth -- --exact win10::native_background_inventory --ignored --nocapture --test-threads=1
+```
+
 ## Device and notification checks
 
 Leave external brightness off unless the monitor is known to implement [Microsoft’s DDC/CI controls](https://learn.microsoft.com/en-us/windows/win32/api/highlevelmonitorconfigurationapi/nf-highlevelmonitorconfigurationapi-setmonitorbrightness). For laptop panels, verify the [supported brightness levels](https://learn.microsoft.com/en-us/windows/win32/power/ioctl-video-set-display-brightness) before changing a value and check that switching power sources retains the other setting. The unit tests substitute replies and leave the physical display alone.
@@ -65,8 +76,8 @@ Use `--check-notifications` to check access without reading the message list, an
 For a running portable copy, Windows PowerShell x64 can count Smooth's UI surfaces without sending anything. The optional switch posts one silent local notification through Windows PowerShell. It removes only the tag it created. Close menus, leave full screen and enable Windows messages and visible banner text in Smooth before testing.
 
 ```powershell
-.\test-notifications.ps1 -Executable .\out\0.3.0-beta.11\SmoothWin10.exe
-.\test-notifications.ps1 -Executable .\out\0.3.0-beta.11\SmoothWin10.exe -SendLocalTest
+.\test-notifications.ps1 -Executable .\out\0.3.0-beta.12\SmoothWin10.exe
+.\test-notifications.ps1 -Executable .\out\0.3.0-beta.12\SmoothWin10.exe -SendLocalTest
 ```
 
 The test checks the Windows history tag and the visible banner control on the matching process. It searches all Smooth surfaces because the first window can be the transparent display layer. `FirstObservedMs` is the time to the first positive UI Automation sample. It includes the sampling delay and is independent of when the physical display presents the frame. A missing match can also mean the panel is busy, the banner text is hidden, the sender is muted or banners are paused. Check those conditions separately. The test does not send anything to a contact.
@@ -76,7 +87,7 @@ The test checks the Windows history tag and the visible banner control on the ma
 From Windows PowerShell, select the exact portable build already running on your desktop.
 
 ```powershell
-.\measure-win10.ps1 -Executable .\out\0.3.0-beta.11\SmoothWin10.exe -Seconds 300 -Interval 5 -Gpu
+.\measure-win10.ps1 -Executable .\out\0.3.0-beta.12\SmoothWin10.exe -Seconds 300 -Interval 5 -Gpu
 ```
 
 The script reads counters for processes of that executable in the current session. It writes no files and starts no panel. Keep replacement mode and notification access unchanged during a sample. If a reader or watchdog starts or exits, take another sample with the new process set.
@@ -90,7 +101,7 @@ Report both the share of all logical processors and the equivalent share of one 
 Start with a maximized window on the primary display. Repeat with two windows [snapped by Windows](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-iswindowarranged) to opposite sides before sampling. The probe picks the pair once and checks both process owners on every observation. Run this check in the existing mode. Move the pointer to the edge, let the bar appear, move away, then reverse direction during a transition. Repeat with a second app. Run preview and replacement as separate samples on a test desktop.
 
 ```powershell
-.\measure-win10.ps1 -Executable .\out\0.3.0-beta.11\SmoothWin10.exe -Seconds 30 -WorkArea
+.\measure-win10.ps1 -Executable .\out\0.3.0-beta.12\SmoothWin10.exe -Seconds 30 -WorkArea
 ```
 
 The check restores the [thread’s DPI context](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setthreaddpiawarenesscontext) after each sample. It reads the [primary work area](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-monitorinfo) and [visible window bounds](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute) in physical pixels. It never changes the work area or switches apps. If the foreground window is not maximized on the primary display at the first sample, the probe looks once for a visible maximized window behind it. `BackgroundSamples` counts observations of that fallback. A maximized foreground window always takes priority. The report excludes window titles, identifiers and content.

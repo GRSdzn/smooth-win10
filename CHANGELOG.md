@@ -1,5 +1,13 @@
 # Smooth Win10 changes
 
+## 0.3.0-beta.12
+
+29 December 2026 · Windows 10 x64
+
+- Anchor recognized Qt and Win32 tray menus to the clicked Smooth icon, including on scaled displays. Keep the app's original commands, focus and size.
+- Recheck a changed unread count against a unique tray button before sending a click. Refresh unavailable icons without directing users to another taskbar.
+- Keep Start and taskbar shortcut menus at their normal size when Windows returns no jump list. Skip the redundant redraw on an empty reply.
+
 ## 0.3.0-beta.11
 
 29 December 2026 · Windows 10 x64

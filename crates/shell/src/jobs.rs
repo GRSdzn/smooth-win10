@@ -37,7 +37,7 @@ pub enum Msg {
     Notes(os::notify::Event),
     Tray(os::tray::Event),
     Promoted(crate::win10::TrayPermit, Vec<crate::win10::BackgroundIcon>),
-    TrayUnavailable(crate::win10::TrayPermit),
+    TrayUnavailable(crate::win10::TrayPermit, crate::win10::TrayAction),
     Windows(os::wins::Change),
     StripColour(std::sync::Weak<crate::adaptive::Target>, Option<u32>),
     Stats(u64, os::stats::Reading, Option<Vec<os::stats::Process>>),

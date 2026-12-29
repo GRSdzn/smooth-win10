@@ -255,6 +255,15 @@ impl Monitor {
         }
     }
 }
+// A display being disconnected can briefly report empty work bounds or
+// fail the DPI query. Never create an overlay with zero scale or extent.
+fn display_geometry(r: RECT, dpi: Option<u32>) -> Option<(i32, i32, f32)> {
+    let w = r.right.checked_sub(r.left)?;
+    let h = r.bottom.checked_sub(r.top)?;
+    let dpi = dpi.filter(|x| (48..=768).contains(x)).unwrap_or(96);
+    (w > 0 && h > 0).then_some((w, h, dpi as f32 / 96.0))
+}
+
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
         unsafe {
@@ -262,19 +271,12 @@ pub fn monitors() -> Vec<Monitor> {
             let mut i = MONITORINFOEXW::default();
             i.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
             if GetMonitorInfoW(m, &mut i as *mut _ as _).as_bool() {
-                let (mut dx, mut dy) = (96, 96);
-                let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-                let r = i.monitorInfo.rcWork; // Keep room for Explorer on every edge.
-                out.push(Monitor {
-                    id: m.0 as isize,
-                    name: text(&i.szDevice),
-                    x: r.left,
-                    y: r.top,
-                    w: r.right - r.left,
-                    h: r.bottom - r.top,
-                    scale: dx as f32 / 96.0,
-                    primary: i.monitorInfo.dwFlags & 1 != 0,
-                });
+                let (mut dx, mut dy) = (0, 0);
+                let dpi = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).ok().map(|_| dx);
+                let r = i.monitorInfo.rcWork;
+                if let Some((w, h, scale)) = display_geometry(r, dpi) {
+                    out.push(Monitor { id: m.0 as isize, name: text(&i.szDevice), x: r.left, y: r.top, w, h, scale, primary: i.monitorInfo.dwFlags & 1 != 0 });
+                }
             }
             true.into()
         }
@@ -468,6 +470,21 @@ pub fn give_back() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_bounds_and_dpi_survive_disconnects_and_negative_origins() {
+        use super::{display_geometry, RECT};
+        let r = RECT { left: -1920, top: -600, right: 0, bottom: 480 };
+        for dpi in [None, Some(0), Some(1), Some(u32::MAX)] {
+            assert_eq!(display_geometry(r, dpi), Some((1920, 1080, 1.0)));
+        }
+        for dpi in [96, 120, 144, 168, 192, 240, 288, 384, 480] {
+            assert_eq!(display_geometry(r, Some(dpi)), Some((1920, 1080, dpi as f32 / 96.)));
+        }
+        for rect in [RECT::default(), RECT { bottom: -600, ..r }, RECT { left: 100, ..r }, RECT { left: i32::MIN, ..r }] {
+            assert!(display_geometry(rect, Some(144)).is_none());
+        }
+    }
+
     #[test]
     fn sums() {
         assert_eq!(super::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");

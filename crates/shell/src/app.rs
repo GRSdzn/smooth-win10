@@ -581,7 +581,7 @@ impl App {
             select_language(Lang::Auto, util::system_look().polish);
             windows::core::Error::new(windows::Win32::Foundation::E_FAIL, tr("Cannot safely load config.toml. Check permissions, file type and the 4 MiB limit."))
         })?;
-        crate::win10::settings(&mut cfg);
+        crate::win10::restrict(&mut cfg);
         let look = util::system_look();
         select_language(cfg.general.language, look.polish);
         if crate::replacement::requested() && cfg.bar.edge != Edge::Bottom {
@@ -2295,7 +2295,8 @@ impl App {
             self.after(Tick::Workspace, 80);
             return;
         }
-        let wanted = crate::layout::requested_height(&self.st.cfg.bar, s.m.scale * self.st.cfg.general.size.factor());
+        let scale = crate::layout::display_scale(s.m.scale * self.st.cfg.general.size.factor(), s.m.w, s.m.h);
+        let wanted = crate::layout::requested_height(&self.st.cfg.bar, scale);
         session.reserve_gap(self.host, &s.m, wanted, self.st.cfg.bar.hide != Hide::Never);
         if s.update_workspace(&self.st) {
             self.dirty = topic::ALL;

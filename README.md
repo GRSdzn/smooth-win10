@@ -3,11 +3,24 @@
 <p align="center"><strong>English</strong> &nbsp;·&nbsp; <a href="README.ru.md">Русский</a> &nbsp;·&nbsp; <a href="README.pl.md">Polski</a></p>
 
 <p align="center"><strong>A floating taskbar that leaves your wallpaper in view.</strong><br>
-Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.3.0-beta.12 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
+Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.3.0-beta.13 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
 
 ![CPU graph on the left, Start and running apps in the centre, status and clock on the right](docs/images/bar-en.png)
 
 Smooth Win10 brings [fursonek’s Smooth](https://github.com/fursonek/smooth) to Windows 10. Start and your apps sit in the centre, with sound and the clock on the right. New profiles hide the bar automatically. Pause at the bottom edge to reveal it. If the Windows taskbar is still visible, pause just above it.
+
+**[Download for Windows 10 x64](https://github.com/GRSdzn/smooth-win10/releases/tag/win10-v0.3.0-beta.13)**
+
+To try it alongside Windows, extract **SmoothWin10-0.3.0-beta.13-x64.zip** to a writable folder and run **SmoothWin10.exe**. This unsigned beta replaces the primary taskbar only if you enable replacement. **Ctrl+Alt+F9** brings Windows back.
+
+## New in beta.13
+
+- Smooth checks the owner of the Windows taskbar before hiding it. On small screens and at high scaling, the layout adjusts to the available space without changing the saved zoom.
+- If a damaged profile has a different recovery copy already, Smooth leaves both files untouched. Back them up before repairing the profile.
+- A new profile follows the Windows display language. Russian and Polish are available alongside the English fallback. Your previous selection takes priority.
+
+<details>
+<summary>Earlier changes</summary>
 
 ## New in beta.12
 
@@ -43,6 +56,8 @@ Click an app icon to minimize or restore its window. When Windows requests the t
 ## New in beta.5
 
 Fast double-clicks in the tray now survive a slow response from Explorer. The grid holds its positions while you press or drag an icon. Taskbar links for different profiles keep their original arguments. While the bar is hidden, the countdown can sleep until the alarm.
+
+</details>
 
 ## Startup and recovery
 
@@ -180,7 +195,7 @@ cargo build --release --locked -p smooth-shell
 
 If you already have the portable ZIP, extract it to a writable folder and run **SmoothWin10.exe**. A new profile starts in preview. Your settings live in `.data` beside the executable. Close Smooth before moving the folder.
 
-The first launch uses Russian. Right-click the bar, open **Настройки → Общие → Язык** and choose **English**. The language menu also offers Polish and automatic language selection.
+A new profile follows the Windows display language. Russian and Polish are available alongside the English fallback. Your previous selection takes priority. Choose **Settings → General → Language** to change it.
 
 ## Replacing the main taskbar
 

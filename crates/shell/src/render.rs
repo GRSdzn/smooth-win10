@@ -236,7 +236,7 @@ fn popover_matrix() -> Result<()> {
                 }
             }
             for w in items {
-                for (width, height, scale) in [(320., 440., 1.), (480., 600., 1.25), (570., 640., 1.5), (768., 512., 1.75), (1706., 1066., 2.)] {
+                for (width, height, scale) in [(320., 440., 1.), (480., 600., 1.25), (570., 640., 1.5), (768., 512., 1.75), (1706., 1066., 2.), (640., 440., 2.5), (720., 1024., 3.)] {
                     let mut ctx = Ctx { strip: None, apps: 0, monitor: 1, w: width, h: height };
                     layout::islands(&st, &gfx.shared, &mut ctx, None);
                     let size = views::size(&st, &gfx.shared, ctx, &w);
@@ -410,7 +410,7 @@ fn settings_matrix() -> Result<()> {
         st.cfg.bar.hidden_apps = vec!["private-test".into()];
         st.cfg.bar.show_module(Island::Disk, true);
         st.cfg.bar.order.swap(0, 1);
-        for (width, height, scale) in [(320.0, 440.0, 1.0), (480.0, 600.0, 1.25), (570.0, 640.0, 1.5), (768.0, 512.0, 1.75), (1280.0, 720.0, 2.0)] {
+        for (width, height, scale) in [(320.0, 440.0, 1.0), (480.0, 600.0, 1.25), (570.0, 640.0, 1.5), (768.0, 512.0, 1.75), (1280.0, 720.0, 2.0), (640.0, 440.0, 2.5), (720.0, 1024.0, 3.0)] {
             let ctx = Ctx { strip: None, apps: 0, monitor: 1, w: width, h: height };
             let mut preview = false;
             let mut quick_preview = false;
@@ -937,7 +937,7 @@ pub fn run(args: &[String]) -> Result<()> {
         };
         if name == "settings-bar" {
             st.cfg.bar = Default::default();
-            crate::win10::settings(&mut st.cfg);
+            crate::win10::restrict(&mut st.cfg);
             st.tasks.retain(|t| t.id != "Notes" && t.id != "MSEdge");
             st.track = None;
             st.code = None;
@@ -1308,7 +1308,7 @@ pub(crate) fn verify_overlay(gfx: &Rc<smooth_compose::Gfx>, monitor: &os::util::
     st.cfg.bar = Default::default();
     st.cfg.bar.fitted(true);
     st.cfg.bar.hide = smooth_core::config::Hide::Never;
-    crate::win10::settings(&mut st.cfg);
+    crate::win10::restrict(&mut st.cfg);
     st.code = None;
     let song = st.track.take();
     st.events.clear();
@@ -2749,7 +2749,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.wallpapers = os::wallpaper::choices(12);
     st.towns = vec![];
     if smooth_core::i18n::russian() {
-        crate::win10::settings(&mut st.cfg);
+        crate::win10::restrict(&mut st.cfg);
         st.cfg.general.name.clear();
         demo_shortcuts(&mut st);
         st.cfg.bar = Default::default();

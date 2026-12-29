@@ -180,7 +180,7 @@ fn is_system_explorer(folder: &str, path: &str) -> bool {
 }
 
 /// The native taskbar classes alone do not identify the user's shell.
-fn tray_owner(pid: u32) -> bool {
+pub(crate) fn tray_owner(pid: u32) -> bool {
     use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
     if pid == 0 || !belongs(unsafe { GetShellWindow() }, pid) {
         return false;
@@ -1089,17 +1089,7 @@ fn refresh_ignores_only_inferred_app_ids() {
     assert!(!same_buttons(&current, &incoming));
 }
 
-pub fn settings(c: &mut Config) {
-    restrict(c);
-    // Migrate only the exact old preset. Keep user-selected widgets and pinned apps.
-    if c.bar.order == [Island::Disk, Island::Memory, Island::Cpu, Island::Status, Island::Pill, Island::Apps] {
-        c.bar.order = smooth_core::config::Bar::default().order;
-        c.bar.floating_panels = true;
-        c.bar.magnify = true;
-    }
-}
-
-/// Reapply platform limits after edits without replacing the new layout.
+/// Apply platform limits without changing the saved widget layout.
 pub fn restrict(c: &mut Config) {
     if crate::replacement::active() {
         c.bar.edge = smooth_core::config::Edge::Bottom;
@@ -1335,10 +1325,10 @@ mod tests {
     fn previous_profile_keeps_windows_shortcuts_and_enables_standalone_win() {
         let mut c = Config::default();
         c.general.win_key = false;
-        settings(&mut c);
+        restrict(&mut c);
         assert!(c.general.smooth_start && !c.general.win_key);
         c.general.smooth_start = false;
-        settings(&mut c);
+        restrict(&mut c);
         assert!(!c.general.smooth_start);
     }
     #[test]
@@ -1377,19 +1367,16 @@ mod tests {
         assert!(!bluetooth_icon("Bluetooth Audio Manager"));
     }
     #[test]
-    fn migrate_only_the_previous_preset() {
+    fn keep_a_user_layout_matching_the_old_preset() {
         use Island::*;
         let mut c = Config::default();
         c.bar.order = vec![Disk, Memory, Cpu, Status, Pill, Apps];
         c.bar.pins = Some(vec!["keep".into()]);
-        settings(&mut c);
-        assert_eq!(c.bar.order, [Cpu, Pill, Apps, Status]);
-        c.bar.order.push(Memory);
-        settings(&mut c);
-        assert!(c.bar.order.contains(&Memory));
-        c.bar.order = vec![Disk, Memory, Cpu, Status, Pill, Apps];
+        c.bar.floating_panels = false;
+        c.bar.magnify = false;
         restrict(&mut c);
         assert_eq!(c.bar.order, [Disk, Memory, Cpu, Status, Pill, Apps]);
+        assert!(!c.bar.floating_panels && !c.bar.magnify);
         assert_eq!(c.bar.pins.unwrap(), ["keep"]);
     }
 
@@ -1400,14 +1387,14 @@ mod tests {
             c.general.replace_taskbar = true;
             c.general.updates = true;
             c.feeds.clipboard = true;
-            settings(&mut c);
+            restrict(&mut c);
             assert!(!c.general.replace_taskbar && !c.general.updates && !c.feeds.clipboard);
             assert!(!c.general.win_key && !c.general.alt_tab && !c.bar.reserve_space);
             assert!(!c.bar.order.contains(&Island::Ai));
             assert!(!c.home.stash);
             assert!(c.home.notifications);
             c.home.notifications = false;
-            settings(&mut c);
+            restrict(&mut c);
             assert!(!c.home.notifications);
             c.home.notifications = true;
         }

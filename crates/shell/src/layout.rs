@@ -42,10 +42,17 @@ pub fn side_gap(st: &State, ctx: Ctx) -> f32 {
     f32::from(st.cfg.bar.side_gap).min((ctx.w * 0.05).max(MARGIN))
 }
 
+/// Keep the same minimum viewport as the compact settings and menu
+/// layouts. This limit is per display and never changes the saved zoom.
+pub fn display_scale(preferred: f32, w: i32, h: i32) -> f32 {
+    let preferred = if preferred.is_finite() && preferred > 0.0 { preferred } else { 1.0 };
+    preferred.min((w as f32 / 320.0).min(h as f32 / 440.0).max(0.5))
+}
+
 /// On unusually small taskbars the requested scale can leave less room
 /// than our minimum button height. Bound it before computing any positions.
 pub fn fit_scale(preferred: f32, free_px: Option<f32>) -> (f32, Option<f32>) {
-    let Some(px) = free_px else { return (preferred, None) };
+    let Some(px) = free_px.filter(|px| px.is_finite() && *px >= 16.0) else { return (preferred, None) };
     let scale = preferred.min(px / 28.0);
     (scale, Some(px / scale))
 }
@@ -679,6 +686,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn display_scale_preserves_normal_desktops_and_bounds_small_viewports() {
+        for (w, h) in [(320, 440), (640, 480), (800, 600), (1024, 728), (1366, 728), (1080, 1920), (1280, 720), (2560, 1600), (3840, 2160), (7680, 4320)] {
+            for zoom in [0.8, 1.0, 1.25, 1.5, 1.75, 2., 2.5, 3., 4., 5.] {
+                let scale = display_scale(zoom, w, h);
+                assert!(scale <= zoom && scale >= 0.5);
+                assert!(w as f32 / scale >= 319.99 && h as f32 / scale >= 439.99);
+                if w as f32 / zoom >= 320. && h as f32 / zoom >= 440. {
+                    assert_eq!(scale, zoom);
+                }
+            }
+        }
+        for invalid in [0., -1., f32::NAN, f32::INFINITY] {
+            assert_eq!(display_scale(invalid, 1920, 1080), 1.);
+            assert_eq!(fit_scale(1.5, Some(invalid)), (1.5, None));
+        }
+        assert_eq!(fit_scale(1.5, Some(2.)), (1.5, None));
+    }
     #[test]
     fn short_windows_strips_keep_usable_buttons_below_maximised_windows() {
         for scale in [1.0, 1.25, 1.5, 2.0, 2.5] {

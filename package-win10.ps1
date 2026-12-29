@@ -1,7 +1,7 @@
 # Package the verified Windows executable and only the documented user-facing files.
 # This script never pushes a tag or publishes a release.
 [CmdletBinding()]
-param([string]$Executable = 'target\release\smooth.exe')
+param([string]$Executable = 'target\release\smooth.exe', [switch]$SoftwareOnly, [switch]$Versioned)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -18,9 +18,10 @@ if ($LASTEXITCODE -or $status) {throw 'Package a clean, committed checkout so th
 $head = git rev-parse --verify HEAD
 if ($LASTEXITCODE) {throw 'Missing source revision'}
 $stem = "SmoothWin10-$version"
-$out = [IO.Path]::GetFullPath("$root\out\release")
+$releaseDir = [IO.Path]::GetFullPath("$root\out\release")
+$out = if ($Versioned) {Join-Path $releaseDir $version} else {$releaseDir}
 if (!$out.StartsWith("$root\out\", [StringComparison]::OrdinalIgnoreCase)) {throw 'Expected local release folder'}
-foreach($directory in "$root\out",$out) {
+foreach($directory in "$root\out",$releaseDir,$out) {
     if (!(Test-Path -LiteralPath $directory)) {New-Item -ItemType Directory -Path $directory | Out-Null}
     if ((Get-Item -Force -LiteralPath $directory).Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Unexpected output link'}
 }
@@ -57,6 +58,7 @@ try {
             'Cargo.toml'
             'Cargo.lock'
             'crates/shell/src/portable.rs'
+            'crates/shell/src/tray_popup.rs'
             'crates/shell/src/preferences.rs'
             'crates/shell/src/view_load.rs'
             'crates/shell/src/main.rs'
@@ -96,7 +98,7 @@ try {
         }
         if ($paths -match '(^|/)(\.data|\.git|out|target)/|\.(exe|pdb|csv|zip)$') {throw 'Unexpected file in source archive'}
     } finally { $sources.Dispose() }
-    & "$PSScriptRoot\test-portable.ps1" -Archive "$stage\$binName" -Executable $exe
+    & "$PSScriptRoot\test-portable.ps1" -Archive "$stage\$binName" -Executable $exe -SoftwareOnly:$SoftwareOnly
     if (!$?) {throw 'Portable validation failed'}
     $checks = foreach ($name in $binName,$srcName) {
         (Get-FileHash -LiteralPath "$stage\$name" -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $name

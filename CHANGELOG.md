@@ -1,5 +1,16 @@
 # Smooth Win10 changes
 
+## 0.3.0-beta.13
+
+29 December 2026 · Windows 10 x64
+
+- Preserve a saved widget order that matches the legacy preset. Limit migration to profiles without explicit floating or magnification settings.
+- Verify that the primary taskbar belongs to the active Windows shell before replacement.
+- Ignore invalid display bounds during monitor changes. Fit menus on small screens at high DPI without changing the user's zoom.
+- Keep an existing recovery copy when a second, different profile is damaged. Read both UTF-16 byte orders and preserve malformed data before recovery.
+- Follow the Windows UI language in new profiles. Preserve explicit English, Polish and Russian selections.
+- Check empty jump lists in CI, exercise portrait layouts and test the portable archive in a Unicode path.
+
 ## 0.3.0-beta.12
 
 29 December 2026 · Windows 10 x64

@@ -3,11 +3,24 @@
 <p align="center"><a href="README.md">English</a> &nbsp;·&nbsp; <a href="README.ru.md">Русский</a> &nbsp;·&nbsp; <strong>Polski</strong></p>
 
 <p align="center"><strong>Pływający pasek zadań z widokiem na tapetę pulpitu.</strong><br>
-Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.3.0-beta.12 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
+Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.3.0-beta.13 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
 
 ![Po lewej wykres obciążenia procesora, na środku Start i aplikacje, po prawej wskaźniki i zegar](docs/images/bar-pl.png)
 
 Smooth Win10 to wersja [Smooth autorstwa fursonek](https://github.com/fursonek/smooth) dla Windows 10. Menu Start i aplikacje znajdują się na środku, a zegar i głośność po prawej. Nowy profil automatycznie chowa pasek. Zatrzymaj wskaźnik przy dolnej krawędzi, aby go wysunąć. Jeśli pasek Windows jest widoczny, zatrzymaj wskaźnik tuż nad nim.
+
+**[Pobierz dla Windows 10 x64](https://github.com/GRSdzn/smooth-win10/releases/tag/win10-v0.3.0-beta.13)**
+
+Rozpakuj **SmoothWin10-0.3.0-beta.13-x64.zip** do folderu z prawem zapisu i uruchom **SmoothWin10.exe**. Ta wersja beta nie ma podpisu cyfrowego. Zastępowanie głównego paska Windows włącza się osobno. **Ctrl+Alt+F9** przywraca pasek Windows.
+
+## Nowości w beta.13
+
+- Przed ukryciem paska Windows Smooth sprawdza, czy należy on do systemowego Eksploratora. Na małych ekranach przy dużym skalowaniu układ dopasowuje się do dostępnego miejsca bez zmiany zapisanego powiększenia.
+- Jeśli istnieje już inna kopia uszkodzonego profilu, oba pliki pozostaną bez zmian. Zachowaj je przed naprawą profilu.
+- Nowy profil korzysta z języka interfejsu Windows. Dla języka polskiego i rosyjskiego dostępne są tłumaczenia, a dla pozostałych języków domyślny jest angielski. Zapisany wybór ma pierwszeństwo.
+
+<details>
+<summary>Wcześniejsze zmiany</summary>
 
 ## Nowości w beta.12
 
@@ -43,6 +56,8 @@ Gdy klikniesz ikonę, aby zminimalizować lub przywrócić okno, Smooth przekazu
 ## Nowości w beta.5
 
 Zasobnik rozpoznaje szybkie podwójne kliknięcie nawet przy wolnej odpowiedzi Eksploratora. Ikony pozostają na swoich miejscach podczas przytrzymywania i przeciągania. Skróty do różnych profili zachowują oryginalne parametry. Gdy pasek jest ukryty, minutnik może czekać na alarm bez odświeżania co sekundę.
+
+</details>
 
 ## Uruchamianie i przywracanie
 
@@ -180,7 +195,7 @@ cargo build --release --locked -p smooth-shell
 
 Jeśli masz już przenośną wersję ZIP, rozpakuj ją do folderu z prawem zapisu i uruchom **SmoothWin10.exe**. Nowy profil uruchamia się w trybie podglądu. Ustawienia znajdują się w folderze `.data` obok pliku wykonywalnego. Zamknij Smooth przed przeniesieniem folderu.
 
-Przy pierwszym uruchomieniu interfejs jest po rosyjsku. Kliknij pasek prawym przyciskiem myszy, otwórz **Настройки → Общие → Язык** i wybierz **Polski**. Język możesz później zmienić w **Ustawienia → Ogólne → Język**.
+Nowy profil korzysta z języka interfejsu Windows. Dla języka polskiego i rosyjskiego dostępne są tłumaczenia, a dla pozostałych języków domyślny jest angielski. Zapisany wybór ma pierwszeństwo. Język zmienisz w sekcji **Ustawienia → Ogólne → Język**.
 
 ## Zastępowanie głównego paska Windows
 

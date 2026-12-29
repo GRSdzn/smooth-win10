@@ -11,6 +11,37 @@ pub fn read(path: &Path) -> Option<String> {
     read_limited(path, u64::MAX - 1).ok().flatten()
 }
 
+/// Keep one exact recovery copy. Reopening the same damaged file is
+/// harmless. Never replace another document, even on concurrent startup.
+pub(crate) fn keep_backup(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read};
+    let mut f = match std::fs::File::create_new(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            let m = std::fs::symlink_metadata(path)?;
+            #[cfg(windows)]
+            let link = std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 != 0;
+            #[cfg(not(windows))]
+            let link = m.is_symlink();
+            if m.is_file() && !link && m.len() == bytes.len() as u64 {
+                let mut old = Vec::new();
+                std::fs::File::open(path)?.take(m.len().saturating_add(1)).read_to_end(&mut old)?;
+                if old == bytes {
+                    return Ok(());
+                }
+            }
+            return Err(Error::new(ErrorKind::AlreadyExists, "A different recovery copy already exists"));
+        }
+        Err(e) => return Err(e),
+    };
+    let result = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
 pub(crate) fn read_limited(path: &Path, limit: u64) -> std::io::Result<Option<String>> {
     use std::io::{Error, ErrorKind, Read};
     let mut wait = [50, 150, 400, 900].into_iter();
@@ -43,13 +74,24 @@ pub(crate) fn read_limited(path: &Path, limit: u64) -> std::io::Result<Option<St
             }
         }
     }
-    if let Some(b) = bytes.strip_prefix(&[0xff, 0xfe]) {
-        // What Notepad calls Unicode.
-        return Ok(Some(String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>())));
+    // Editors can produce either UTF-16 BOM. Preserve the byte stream
+    // before recovering from a truncated unit or unpaired surrogate.
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        let little = bytes[0] == 0xff;
+        let (units, tail) = bytes[2..].as_chunks::<2>();
+        let utf16 = units.iter().copied().map(|unit| if little { u16::from_le_bytes(unit) } else { u16::from_be_bytes(unit) }).collect::<Vec<_>>();
+        let mut text = String::from_utf16_lossy(&utf16);
+        if !tail.is_empty() || text.encode_utf16().ne(utf16) {
+            keep_backup(&path.with_extension("bad"), &bytes)?;
+            if !tail.is_empty() {
+                text.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+        return Ok(Some(text));
     }
     let b = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
     if std::str::from_utf8(b).is_err() {
-        write_atomic(&path.with_extension("bad"), &bytes)?;
+        keep_backup(&path.with_extension("bad"), &bytes)?;
     }
     Ok(Some(String::from_utf8_lossy(b).into_owned()))
 }
@@ -58,7 +100,7 @@ pub(crate) fn read_limited(path: &Path, limit: u64) -> std::io::Result<Option<St
 pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
     let Some(text) = read(path) else { return T::default() };
     serde_json::from_str(&text).unwrap_or_else(|_| {
-        let _ = std::fs::rename(path, path.with_extension("bad"));
+        let _ = keep_backup(&path.with_extension("bad"), text.as_bytes());
         T::default()
     })
 }
@@ -80,12 +122,7 @@ pub fn load_document<T: DeserializeOwned + Default>(path: &Path) -> std::io::Res
         Err(_) => {
             // Keep the original in place until the first valid save. Never
             // overwrite a previous, unrelated recovery copy.
-            let backup = path.with_extension("broken.json");
-            match read_limited(&backup, MAX_DOCUMENT)? {
-                None => write_atomic(&backup, text.as_bytes())?,
-                Some(old) if old == text => {}
-                Some(_) => return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "A different recovery copy already exists")),
-            }
+            keep_backup(&path.with_extension("broken.json"), text.as_bytes())?;
             Ok(T::default())
         }
     }
@@ -263,6 +300,25 @@ mod tests {
         }
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(&bad);
+    }
+    #[test]
+    fn preserves_non_utf8_bytes_and_never_replaces_a_different_backup() {
+        let p = std::env::temp_dir().join(format!("smooth-encoding-{}.txt", std::process::id()));
+        let bad = p.with_extension("bad");
+        std::fs::write(&p, [0xfe, 0xff, 0x04, 0x2f]).unwrap();
+        assert_eq!(read(&p).as_deref(), Some("Я"));
+        assert!(!bad.exists());
+        let truncated = [0xff, 0xfe, 0x41, 0, 0x42];
+        std::fs::write(&p, truncated).unwrap();
+        for _ in 0..2 {
+            assert_eq!(read(&p).as_deref(), Some("A�"));
+            assert_eq!(std::fs::read(&bad).unwrap(), truncated);
+        }
+        std::fs::write(&p, [0xff, 0xfe, 0, 0xd8]).unwrap();
+        assert!(read_limited(&p, 16).is_err());
+        assert_eq!(std::fs::read(&bad).unwrap(), truncated);
+        std::fs::remove_file(p).unwrap();
+        std::fs::remove_file(bad).unwrap();
     }
     #[test]
     fn screen_time() {

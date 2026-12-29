@@ -41,6 +41,8 @@ try {
     # Even explicitly selected replacement modes must respect the diagnostic flag.
     Test-PortableMode @('--startup') 2
     Test-PortableMode @('--replace') 2
+    Test-PortableMode @('--startup','--replace') 2
+    Test-PortableMode @('--not-a-command') 2
     if (Test-Path -LiteralPath $profilePath) {throw 'Protected launch created a profile'}
     if ($SoftwareOnly) {
         # Use CPU rendering with a synthetic profile. Neither signal another

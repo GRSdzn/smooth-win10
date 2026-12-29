@@ -240,7 +240,8 @@ impl Overlay {
     }
     fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize) -> Result<Overlay> {
         let pixels = crate::replacement::strip(m, 1.0, fit_taskbar(&st.cfg.bar));
-        let (scale, fitted) = layout::fit_scale(m.scale * st.cfg.general.size.factor(), pixels);
+        let preferred = layout::display_scale(m.scale * st.cfg.general.size.factor(), m.w, m.h);
+        let (scale, fitted) = layout::fit_scale(preferred, pixels);
         let c = &gfx.compositor;
         // Not the topmost layer: live pictures of windows go above it.
         let root = c.CreateContainerVisual()?;

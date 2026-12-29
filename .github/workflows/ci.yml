@@ -18,11 +18,11 @@ jobs:
   check:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -35,7 +35,7 @@ jobs:
       - name: Check settings and popovers with software rendering
         shell: pwsh
         run: |
-          foreach ($case in 'render::settings_matrix', 'render::popover_matrix', 'render::strip_parity', 'render::raster_controls', 'render::view_load::window_strips') {
+          foreach ($case in 'render::empty_jump_menu', 'render::settings_matrix', 'render::popover_matrix', 'render::strip_parity', 'render::raster_controls', 'render::view_load::window_strips') {
             cargo test --locked -p smooth-shell --bin smooth -- --exact $case --ignored --nocapture --test-threads=1 | Tee-Object -Variable result
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             if (($result -join ' ') -notmatch 'test result: ok\. 1 passed;') { throw "Missing test $case" }
@@ -54,13 +54,21 @@ jobs:
   release:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update && rustup default stable
-      - run: cargo build --release --locked -p smooth-shell
+      - name: Build a portable binary without runner paths
+        shell: pwsh
+        run: |
+          $env:CARGO_ENCODED_RUSTFLAGS = @(
+            '-Dwarnings'
+            "--remap-path-prefix=$env:USERPROFILE=home"
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=workspace"
+          ) -join [char]31
+          cargo build --release --locked -p smooth-shell
       - run: target\release\smooth.exe --version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: smooth-win10-check-x64
           path: target/release/smooth.exe

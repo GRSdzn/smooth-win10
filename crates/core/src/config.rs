@@ -804,7 +804,7 @@ pub struct Ai {
 impl Default for General {
     fn default() -> Self {
         Self {
-            language: Lang::Ru,
+            language: Lang::Auto,
             name: String::new(),
             size: Size::Normal,
             replace_taskbar: true,
@@ -1075,6 +1075,13 @@ impl Config {
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
         };
+        // Only migrate files from before floating panels and magnification.
+        // A modern profile may deliberately reproduce the original order.
+        if t.get("bar").and_then(toml::Value::as_table).is_some_and(|bar| !bar.contains_key("floating_panels") && !bar.contains_key("magnify"))
+            && c.bar.order == [Island::Disk, Island::Memory, Island::Cpu, Island::Status, Island::Pill, Island::Apps]
+        {
+            c.bar.order = Bar::default().order;
+        }
         c.profiles.retain(|_, style| style.normalize());
         c.repair();
         c
@@ -1180,7 +1187,7 @@ impl Config {
             Err(_) => {
                 // Keep one recoverable copy of a hand-edited profile. If we
                 // cannot keep it, do not start a session that could replace it.
-                crate::store::write_atomic(&path.with_extension("broken.toml"), text.as_bytes())?;
+                crate::store::keep_backup(&path.with_extension("broken.toml"), text.as_bytes())?;
                 Ok(Self::default())
             }
         }
@@ -1578,7 +1585,45 @@ mod tests {
         assert_eq!(Config::load(&p), Config::default());
         let copy = p.with_extension("broken.toml");
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "[look\ntint = 0.5");
+        assert_eq!(Config::try_load(&p).unwrap(), Config::default());
+        std::fs::write(&p, "[general").unwrap();
+        assert_eq!(Config::try_load(&p).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "[general");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "[look\ntint = 0.5");
         let _ = (std::fs::remove_file(p), std::fs::remove_file(copy));
+    }
+    #[test]
+    fn only_migrate_a_legacy_layout_without_explicit_preferences() {
+        use Island::*;
+        let mut cfg = Config::default();
+        cfg.bar.order = vec![Disk, Memory, Cpu, Status, Pill, Apps];
+        cfg.bar.pins = Some(vec!["keep".into()]);
+        cfg.bar.floating_panels = false;
+        cfg.bar.magnify = false;
+        let saved = Config::parse(&toml::to_string(&cfg).unwrap());
+        assert_eq!(saved.bar.order, cfg.bar.order);
+        assert!(!saved.bar.magnify && !saved.bar.floating_panels);
+        let mut table = toml::Table::try_from(&cfg).unwrap();
+        let bar = table.get_mut("bar").unwrap().as_table_mut().unwrap();
+        bar.remove("magnify");
+        bar.remove("floating_panels");
+        let legacy = Config::from_table(table.clone());
+        assert_eq!(legacy.bar.order, Bar::default().order);
+        assert_eq!(legacy.bar.pins, cfg.bar.pins);
+        for key in ["magnify", "floating_panels"] {
+            let mut custom = table.clone();
+            custom.get_mut("bar").unwrap().as_table_mut().unwrap().insert(key.into(), false.into());
+            assert_eq!(Config::from_table(custom).bar.order, cfg.bar.order);
+        }
+    }
+    #[test]
+    fn new_profiles_follow_windows_and_saved_languages_are_preserved() {
+        assert_eq!(Config::default().general.language, Lang::Auto);
+        for language in [Lang::Ru, Lang::En, Lang::Pl, Lang::Auto] {
+            let mut cfg = Config::default();
+            cfg.general.language = language;
+            assert_eq!(Config::parse(&toml::to_string(&cfg).unwrap()).general.language, language);
+        }
     }
     #[test]
     fn an_unreadable_profile_is_not_a_factory_reset() {

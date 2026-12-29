@@ -502,7 +502,8 @@ fn candidate() -> Result<Ticket> {
     unsafe {
         let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let mut r = RECT::default();
-        if !IsWindowVisible(h).as_bool()
+        if !crate::win10::tray_owner(ticket.explorer)
+            || !IsWindowVisible(h).as_bool()
             || GetWindowRect(h, &mut r).is_err()
             || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m).as_bool()
             || m.dwFlags & 1 == 0
@@ -646,8 +647,12 @@ pub fn strip(m: &util::Monitor, scale: f32, fit: bool) -> Option<f32> {
     if !unsafe { GetMonitorInfoW(HMONITOR(m.id as _), &mut info) }.as_bool() {
         return None;
     }
-    let available = (m.y + m.h - info.rcWork.bottom) as f32 / scale;
-    (available > 0.0).then_some(available)
+    // A one- or two-pixel reveal edge is not a taskbar reservation.
+    let px = m.y.checked_add(m.h)?.checked_sub(info.rcWork.bottom)?;
+    if px < 16 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    Some(px as f32 / scale)
 }
 
 pub fn expand(m: &mut util::Monitor) {

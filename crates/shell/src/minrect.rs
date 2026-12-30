@@ -1,6 +1,6 @@
 //! Let Windows draw the *only* minimize/restore transition. No screenshots,
 //! duplicate thumbnail, window changes, hooks in other processes or frame timer.
-//! The existing shell receiver answers exactly one request from a dock click.
+//! A live dock click overrides the remembered resting position of each icon.
 use crate::state::WindowTarget;
 use smooth_core::Rect;
 use smooth_platform::{util::hwnd, wins};
@@ -22,7 +22,19 @@ struct Anchor {
     expires: Instant,
 }
 thread_local! {
+    static ICONS: std::cell::RefCell<Vec<(WindowTarget,isize,Bounds)>>=const{std::cell::RefCell::new(Vec::new())};
     static PENDING: Cell<Option<Anchor>> = const { Cell::new(None) };
+}
+
+pub fn remember(icons: impl Iterator<Item = (WindowTarget, isize, Rect)>) {
+    ICONS.with_borrow_mut(|cache| {
+        cache.clear();
+        cache.extend(icons.filter_map(|(target, monitor, r)| Some((target, monitor, physical(r)?))));
+    });
+}
+
+fn usable(b: Bounds) -> bool {
+    b == [0; 4] || valid(b)
 }
 
 fn physical(r: Rect) -> Option<Bounds> {
@@ -97,15 +109,34 @@ unsafe fn packet(l: LPARAM) -> Option<*mut Request> {
 /// Called only inside the shell host's HSHELL_GETMINRECT window procedure.
 /// USER32 lends the caller the mutable request until this callback returns.
 pub unsafe fn reply(l: LPARAM) -> LRESULT {
-    let Some(a) = pending(Instant::now()) else { return LRESULT(0) };
+    let click = pending(Instant::now());
+    if click.is_none() && ICONS.with_borrow(Vec::is_empty) {
+        return LRESULT(0);
+    }
     unsafe {
         let Some(p) = packet(l) else { return LRESULT(0) };
-        if (*p).window != a.target.hwnd || !valid((*p).bounds) || wins::pid(hwnd(a.target.hwnd)) != a.target.pid {
+        let h = (*p).window;
+        if h == 0 || !usable((*p).bounds) {
             return LRESULT(0);
         }
-        (*p).bounds = a.bounds;
+        let live = click.filter(|a| a.target.hwnd == h);
+        let (target, bounds) = if let Some(a) = live {
+            (a.target, a.bounds)
+        } else {
+            let Some((target, monitor, bounds)) = ICONS.with_borrow(|icons| icons.iter().find(|(t, _, _)| t.hwnd == h).copied()) else { return LRESULT(0) };
+            if monitor == 0 || MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONULL).0 as isize != monitor {
+                return LRESULT(0);
+            }
+            (target, bounds)
+        };
+        if target.pid == 0 || wins::pid(hwnd(h)) != target.pid {
+            return LRESULT(0);
+        }
+        (*p).bounds = bounds;
+        if live.is_some() {
+            cancel();
+        }
     }
-    cancel();
     LRESULT(1)
 }
 
@@ -114,6 +145,16 @@ mod tests {
     use super::*;
     use smooth_core::rect;
 
+    #[test]
+    fn cached_icons_follow_layout_and_accept_empty_shell_position() {
+        let t = WindowTarget { hwnd: 10, pid: 20 };
+        remember([(t, 1, rect(120., 300., 32., 32.))].into_iter());
+        assert_eq!(ICONS.with_borrow(|v| v[0].2), [120, 300, 152, 332]);
+        remember(std::iter::empty());
+        assert!(ICONS.with_borrow(Vec::is_empty));
+        assert!(usable([0; 4]));
+        assert!(!usable([300, 200, 0, 0]));
+    }
     #[test]
     fn native_coordinates_are_signed_physical_pixels() {
         assert_eq!(size_of::<Request>(), size_of::<isize>() + 8);
@@ -246,6 +287,15 @@ mod tests {
                 assert_eq!(OBSERVED.get(), physical(source));
                 assert!(PENDING.get().is_none());
             }
+            // Title-bar or keyboard commands have no preceding dock click.
+            remember([(target, monitor, source)].into_iter());
+            for mode in [SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE] {
+                OBSERVED.set(None);
+                let _ = ShowWindow(h, mode);
+                pump();
+                assert_eq!(OBSERVED.get(), physical(source));
+            }
+            remember(std::iter::empty());
             let _ = ShowWindow(h, SW_HIDE);
             drop((sample, second, first));
             let _ = UnregisterClassW(class, Some(instance.into()));

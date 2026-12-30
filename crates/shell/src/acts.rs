@@ -203,7 +203,7 @@ impl App {
                 }
             }
             Act::Window(h) => {
-                let from_dock = matches!(self.panel(), Some(What::Windows(_) | What::Widget(smooth_core::config::Island::Apps)));
+                let from_dock = at.slot == Slot::Menu || matches!(self.panel(), Some(What::Windows(_) | What::Widget(smooth_core::config::Island::Apps)));
                 self.close(false);
                 self.activate_from(h, from_dock.then_some(at));
             }
@@ -846,7 +846,7 @@ impl App {
     // Only Windows animates the window. Supply the location of the actual
     // app button just before the asynchronous minimize/restore request.
     fn dock_transition(&self, at: At, id: &str, target: WindowTarget, minimize: bool) -> bool {
-        if self.run.hands_off || self.game || !self.st.cfg.bar.window_flight || self.covered.contains(&at.monitor) || self.motion.reduced || !self.st.animates() || self.st.strong_contrast() {
+        if self.run.hands_off || self.game || !self.st.cfg.bar.window_flight || self.motion.reduced || !self.st.animates() || self.st.strong_contrast() {
             return false;
         }
         let Some(screen) = self.screens.iter().find(|s| s.m.id == at.monitor) else { return false };

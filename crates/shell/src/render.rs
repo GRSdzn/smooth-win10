@@ -1429,13 +1429,13 @@ pub(crate) fn verify_overlay(gfx: &Rc<smooth_compose::Gfx>, monitor: &os::util::
             o.with(&st, motion, slot, |cx, surface| -> Result<()> {
                 for place in surface.page.order() {
                     if let Some(id) = surface.page.spot(place).and_then(|s| s.pic.clone()) {
-                        surface.page.hover(cx, Some(place))?;
+                        surface.page.hover(cx, &surface.what, Some(place))?;
                         surface.page.poke(cx, &id, Poke::Down)?;
                         surface.page.poke(cx, &id, Poke::Up)?;
                         surface.page.poke(cx, &id, Poke::Select)?;
                     }
                 }
-                surface.page.hover(cx, None)?;
+                surface.page.hover(cx, &surface.what, None)?;
                 Ok(())
             })
             .ok_or_else(|| fail("Missing app buttons"))??;
@@ -1443,12 +1443,12 @@ pub(crate) fn verify_overlay(gfx: &Rc<smooth_compose::Gfx>, monitor: &os::util::
         st.cfg.bar.icon_effect = Default::default();
         o.with(&st, motion, slot, |cx, surface| -> Result<()> {
             let page = &mut surface.page;
-            page.hover(cx, Some(place))?;
+            page.hover(cx, &surface.what, Some(place))?;
             page.press(cx, place, Some((x - apps.x, apps.h / 2.0)))?;
             page.poke(cx, "start:", Poke::Down)?;
             page.poke(cx, "start:", Poke::Up)?;
             page.press(cx, place, None)?;
-            page.hover(cx, None)?;
+            page.hover(cx, &surface.what, None)?;
             Ok(())
         })
         .ok_or_else(|| fail("App surface disappeared"))??;

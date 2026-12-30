@@ -786,7 +786,9 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let alert = st.alert(t);
             let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"])) };
             if on && bar.highlight_active {
-                ui.p.fill(button(r), rounded(ui, button(r)), c.accent.alpha(if c.dark { 0.19 } else { 0.15 }));
+                let tile = button(r);
+                let tint = c.accent.alpha(if c.dark { 0.19 } else { 0.15 });
+                ui.out.sprites.push(Sprite { key: format!("tile:{}", t.id), r: tile, draw: Drawn::Plate(tint, rounded(ui, tile)), magnify: false });
             }
             let s = ui.spot(button(r), &format!("{name}{open}"), rounded(ui, button(r)), Act::App(t.id.clone()));
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
@@ -823,12 +825,12 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 } else {
                     c.faint
                 };
-                // The active line keeps its identity as focus moves between apps.
-                let key = if on { "active:indicator".to_owned() } else { format!("dot:{}", t.id) };
+                // An indicator belongs to its app, including while that app fades out.
+                let key = format!("dot:{}", t.id);
                 let h = if bar.indicator == AppIndicator::Dot { 2.75 } else { 2.0 };
                 let pad = (((r.h - icon.h) * 0.5 - h) * 0.5).clamp(1.5, 3.0);
                 let y = if bar.edge == smooth_core::config::Edge::Top { r.y + pad } else { r.bottom() - pad - h };
-                ui.out.sprites.push(Sprite { key, r: rect(r.cx() - w / 2.0, y, w, h), draw: Drawn::Dot(col), magnify: false });
+                ui.out.sprites.push(Sprite { key, r: rect(r.cx() - w / 2.0, y, w, h), draw: Drawn::Plate(col, h * 0.5), magnify: false });
             }
         });
     }

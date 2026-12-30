@@ -1,5 +1,11 @@
 # Smooth Win10 changes
 
+## Unreleased
+
+- Keep dock icons, active highlights and running indicators aligned as apps close. Fade the departing icon in place and avoid restarting movement on an unrelated repaint.
+- Use smaller, single-surface window previews with a lighter hover treatment and a compact close control.
+- Anchor minimize and restore transitions to the app icon, including title-bar minimize on supported Windows 10 windows.
+
 ## 0.3.0-beta.13
 
 29 December 2026 · Windows 10 x64

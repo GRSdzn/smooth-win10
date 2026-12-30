@@ -924,6 +924,22 @@ impl App {
         for s in &mut self.screens {
             failed |= s.refresh(&self.st, self.motion, &self.shown, dirty).is_err();
         }
+        if dirty & topic::APPS != 0 || failed {
+            let enabled = !failed
+                && self.visible
+                && self.replacement.is_some()
+                && !self.run.hands_off
+                && !self.game
+                && self.st.cfg.bar.window_flight
+                && !self.motion.reduced
+                && self.st.animates()
+                && !self.st.strong_contrast();
+            crate::minrect::remember(self.st.wins.iter().filter(|_| enabled).filter_map(|w| {
+                let id = self.st.owner.get(&w.hwnd)?;
+                let screen = self.screens.iter().find(|s| s.m.id == w.monitor)?;
+                Some((crate::state::WindowTarget::from(w), w.monitor, screen.resting_icon(id)?))
+            }));
+        }
         // The graphics device can be taken away at any time: a driver update, a crash, sleep.
         if failed && self.replacement.is_some() {
             self.replacement.take();
@@ -1494,6 +1510,7 @@ impl App {
                 self.visible = on;
                 if !on {
                     crate::minrect::cancel();
+                    crate::minrect::remember(std::iter::empty());
                 }
                 self.sync_strip();
                 self.sync_keys();
@@ -2682,6 +2699,7 @@ impl App {
             self.game = game;
             if game {
                 crate::minrect::cancel();
+                crate::minrect::remember(std::iter::empty());
                 self.cancel(Tick::InputLanguage);
             } else {
                 self.input_language_changed();

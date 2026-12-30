@@ -1,16 +1,16 @@
 //! A piece of glass together with what is in it. Painting happens only here; everything that
 //! moves is handed to the compositor.
 use crate::state::{Field, State, What};
-use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
+use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Ui};
 use crate::views;
 use smooth_compose::glass::{fade, go, scale, zoom};
 use smooth_compose::parts::{glide, soft_edges, Caret, Frame, Lens, Marquee, Wave};
 use smooth_compose::play;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
 use smooth_core::color::Color;
-use smooth_core::config::{Edge, IconEffect};
+use smooth_core::config::{Edge, IconEffect, Island};
 use smooth_core::{rect, Rect};
-use smooth_motion::{Motion, Spring};
+use smooth_motion::{Animated, Motion, Spring};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -204,6 +204,7 @@ struct Body {
     scroller: ContainerVisual,
     strips: BTreeMap<i32, Layer>,
     hover: Frame,
+    marker: Option<Frame>,
     ring: Option<Frame>,
     focus: Option<Frame>,
     caret: Option<Caret>,
@@ -243,6 +244,7 @@ impl Body {
             scroller,
             strips: BTreeMap::new(),
             hover,
+            marker: None,
             ring: None,
             focus: None,
             caret: None,
@@ -516,15 +518,33 @@ impl Body {
     }
 }
 
+fn sprite_origin(span: f32, width: f32) -> f32 {
+    (span - width) * 0.5
+}
+
+// Round the size independently of position so that passing through a fractional
+// pixel at e.g. 125% DPI does not resize the bitmap or change its pivot.
+fn sprite_rect(r: Rect, scale: f32, origin: f32) -> Rect {
+    let (w, h) = ((r.w * scale).round(), (r.h * scale).round());
+    rect(origin + (r.cx() * scale - w * 0.5).round(), (r.cy() * scale - h * 0.5).round(), w, h)
+}
+
+fn closest_slot(x: f32, slot: f32, centres: impl Iterator<Item = f32>) -> Option<usize> {
+    centres.enumerate().map(|(i, centre)| (i, (x - centre).abs())).min_by(|a, b| a.1.total_cmp(&b.1)).filter(|&(_, distance)| distance <= slot * 0.5 + 0.5).map(|(i, _)| i)
+}
+
 /// A sprite on screen. A picture has two parts: the outer one glides to its place and grows under
 /// the pointer, the picture inside gives way and hops.
 struct Live {
-    sprite: Sprite,
+    draw: Drawn,
+    bounds: Rect,
+    carried: bool,
+    x: Animated,
     pic: Option<(ContainerVisual, Layer)>,
     // Independent of the layout, magnification and click animations.
     lift: Option<ContainerVisual>,
     pivot_y: f32,
-    dot: Option<Frame>,
+    plate: Option<Frame>,
 }
 
 /// What can happen to a picture.
@@ -569,11 +589,13 @@ pub struct Page {
     size: Rect,
     body: Option<Body>,
     hover: Option<Frame>,
+    marker: Option<Frame>,
     ring: Option<Frame>,
     focus: Option<Frame>,
     caret: Option<Caret>,
     wave: Option<(Rect, Color, Wave)>,
     marquee: Option<(Rect, String, Marquee)>,
+    sprite_span: f32,
     sprites: HashMap<String, Live>,
     raised: Option<String>,
     /// On their way out: from where to take them, and when.
@@ -582,6 +604,39 @@ pub struct Page {
     /// Follows the pointer, so it is not told where to be.
     pub held: Option<String>,
     pub out: Out,
+}
+
+/// Keep status feedback centred on the glyph even when neighbouring
+/// controls have different hit widths. Whole modules light as a unit.
+fn bar_hover(r: Rect, radius: f32, page: Rect, scale: f32) -> (Rect, f32) {
+    let target = px(r, scale);
+    if target.w >= page.w - 1. && target.h >= page.h - 1. {
+        return (target, radius * scale);
+    }
+    let h = r.h.min(22.);
+    let width = if r.w <= 36. { r.w.min(h) } else { (r.w - 4.).max(h) };
+    (px(r.center(width, h), scale), radius.min(h * 0.5) * scale)
+}
+
+/// Reuse one compositor shape, even in a long scrolling window list.
+/// Never sweep the indicator through a neighbouring thumbnail on a grid.
+fn show_marker(cx: &Cx, frame: &mut Option<Frame>, host: &ContainerVisual, size: (f32, f32), r: Rect, time: Duration) -> Result<()> {
+    if frame.is_none() {
+        let f = Frame::new(cx.gfx, size, 0., cx.st.pal.accent)?;
+        host.Children()?.InsertAtTop(&f.visual)?;
+        *frame = Some(f);
+    }
+    let f = frame.as_ref().unwrap();
+    let old = f.at();
+    if old == Some(r) {
+        return Ok(());
+    }
+    let adjacent = old.is_some_and(|a| a.x == r.x && (a.y - r.y).abs() <= 40. * cx.scale);
+    f.go(r, r.h * 0.5, cx.motion.follow().filter(|_| adjacent), time)?;
+    if old.is_some() && !adjacent && !time.is_zero() {
+        fade(&f.visual, Some(0.), 1., time, Duration::ZERO)?;
+    }
+    Ok(())
 }
 
 impl Page {
@@ -599,11 +654,13 @@ impl Page {
             size: Rect::default(),
             body: None,
             hover: None,
+            marker: None,
             ring: None,
             focus: None,
             caret: None,
             wave: None,
             marquee: None,
+            sprite_span: 0.0,
             sprites: HashMap::new(),
             raised: None,
             gone: vec![],
@@ -627,17 +684,33 @@ impl Page {
         Ok(())
     }
 
+    // Only the coordinate space spans the monitor. The sprites are small individual
+    // visuals. A new dock width must not shift the origin of old or retiring sprites.
+    fn pin(&mut self, cx: &Cx, glass: &Glass, w: &What, p: Rect) -> Result<()> {
+        glass.pin(&self.root, p.w, p.h)?;
+        let span = if matches!(w, What::Island(Island::Apps)) { (cx.ctx.w * cx.scale).round() } else { p.w };
+        if (span, p.h) != (self.sprite_span, self.size.h) {
+            glass.pin(&self.above, span, p.h)?;
+        }
+        self.sprite_span = span;
+        self.size = p;
+        Ok(())
+    }
+
+    pub fn sprite_x(&self, x: f32) -> f32 {
+        x + sprite_origin(self.sprite_span, self.size.w)
+    }
+
     /// `at`: the glass' target in units of the interface. `swap`: another list under the same
     /// chrome, so the list cross-fades and starts at its top, however alike the two lists are.
     fn paint(&mut self, cx: &Cx, glass: &Glass, w: &What, at: Rect, swap: bool) -> Result<()> {
         let k = cx.scale;
         let p = px(at, k);
-        if (p.w, p.h) != (self.size.w, self.size.h) {
-            self.size = p;
-            glass.pin(&self.root, p.w, p.h)?;
-            glass.pin(&self.above, p.w, p.h)?;
+        let resized = (p.w, p.h) != (self.size.w, self.size.h);
+        if resized {
+            self.pin(cx, glass, w, p)?;
             // These are as large as the page.
-            for f in [self.hover.take(), self.ring.take(), self.focus.take()].into_iter().flatten() {
+            for f in [self.hover.take(), self.marker.take(), self.ring.take(), self.focus.take()].into_iter().flatten() {
                 self.drop_part(&f.visual);
             }
         }
@@ -649,7 +722,7 @@ impl Page {
         })?;
         self.out = out;
         self.parts(cx)?;
-        self.sprites(cx)?;
+        self.sprites(cx, if resized { cx.motion.retreat() } else { cx.motion.follow() })?;
         match self.out.body {
             Some((area, total)) => {
                 if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
@@ -704,7 +777,7 @@ impl Page {
         }
         if swap {
             // Places have new numbers: no frame may stay on the place it had.
-            self.hover(cx, None)?;
+            self.hover(cx, w, None)?;
             self.focus(cx, w, None)?;
         }
         Ok(())
@@ -791,33 +864,37 @@ impl Page {
     }
 
     /// Match the sprites on screen with the ones the view declared: move, change, add, remove.
-    fn sprites(&mut self, cx: &Cx) -> Result<()> {
+    fn sprites(&mut self, cx: &Cx, spring: Option<Spring>) -> Result<()> {
+        if self.out.sprites.is_empty() && self.sprites.is_empty() {
+            return Ok(());
+        }
         let k = cx.scale;
         let kids = self.above.Children()?;
-        let list = std::mem::take(&mut self.out.sprites);
         let first = self.sprites.is_empty();
+        let now = Instant::now();
         let mut old = std::mem::take(&mut self.sprites);
-        for s in &list {
-            let r = px(s.r, k);
-            let was = old.remove(&s.key);
-            let fresh = was.is_none();
-            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, lift: None, pivot_y: 0.0, dot: None });
-            let q = r.h / 2.0;
+        self.sprites.reserve(self.out.sprites.len());
+        for s in &self.out.sprites {
+            let r = sprite_rect(s.r, k, self.sprite_x(0.0));
+            let (key, mut live) = old
+                .remove_entry(&s.key)
+                .unwrap_or_else(|| (s.key.clone(), Live { draw: s.draw.clone(), bounds: Rect::default(), carried: false, x: Animated::new(r.x), pic: None, lift: None, pivot_y: 0.0, plate: None }));
             match &s.draw {
-                Drawn::Dot(col) => {
-                    if live.dot.is_none() {
-                        let f = Frame::new(cx.gfx, (self.size.w * 4.0, self.size.h * 2.0), 0.0, *col)?;
+                Drawn::Plate(col, radius) => {
+                    if live.plate.is_none() {
+                        let f = Frame::new(cx.gfx, (self.sprite_span, self.size.h), 0.0, *col)?;
                         kids.InsertAtBottom(&f.visual)?;
-                        live.dot = Some(f);
+                        live.plate = Some(f);
                     }
-                    let d = live.dot.as_ref().unwrap();
-                    if live.sprite.draw != s.draw {
+                    let d = live.plate.as_ref().unwrap();
+                    if live.draw != s.draw {
                         d.color(cx.gfx, *col)?;
                     }
-                    d.go(r, q, cx.motion.follow(), cx.motion.content_in())?;
+                    d.go(r, radius * k, spring, cx.motion.content_in())?;
                 }
                 _ => {
-                    let changed = live.sprite.draw != s.draw || live.sprite.r.w != s.r.w;
+                    let fresh = live.pic.is_none();
+                    let changed = live.draw != s.draw || (live.bounds.w, live.bounds.h) != (r.w, r.h);
                     if live.pic.is_none() {
                         let (holder, l) = (cx.gfx.compositor.CreateContainerVisual()?, cx.gfx.layer()?);
                         if s.magnify && cx.st.cfg.bar.hover_lift != 0 && !cx.motion.reduced {
@@ -856,8 +933,11 @@ impl Page {
                             cx.lens.attach(&holder.cast()?, reach * k)?;
                         }
                     }
-                    if self.held.as_deref() != Some(&s.key) {
-                        glide(holder, r.x, r.y, cx.motion.follow().filter(|_| !fresh))?;
+                    if self.held.as_deref() != Some(&s.key) && (live.carried || (live.bounds.x, live.bounds.y) != (r.x, r.y) || fresh) {
+                        let movement = spring.filter(|_| !fresh);
+                        glide(holder, r.x, r.y, movement)?;
+                        live.x.go(now, r.x, movement);
+                        live.carried = false;
                     }
                     if fresh && !first {
                         fade(holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
@@ -865,32 +945,60 @@ impl Page {
                     }
                 }
             }
-            live.sprite = s.clone();
-            self.sprites.insert(s.key.clone(), live);
+            live.draw = s.draw.clone();
+            live.bounds = r;
+            self.sprites.insert(key, live);
         }
-        let out = cx.motion.popover();
+        // Finish fading before the neighbours occupy the vacated slot.
+        let out = cx.motion.content_out();
         for (key, l) in old {
             if self.raised.as_ref() == Some(&key) {
                 self.raised = None;
             }
-            let v: Visual = match (&l.pic, &l.dot) {
-                (Some((holder, l)), _) => {
-                    zoom(&l.visual, None, 0.88, out)?;
+            let v: Visual = match (&l.pic, &l.plate) {
+                (Some((holder, layer)), _) => {
+                    if !out.is_zero() {
+                        // Leave the pointer lens on the parent undisturbed.
+                        zoom(&layer.visual, None, 0.76, out)?;
+                    }
                     holder.cast()?
                 }
                 (_, Some(d)) => d.visual.cast()?,
                 _ => continue,
             };
-            fade(&v, None, 0.0, out, Duration::ZERO)?;
-            self.gone.push((self.above.clone(), v, Instant::now() + out));
+            if out.is_zero() {
+                kids.Remove(&v)?;
+            } else {
+                fade(&v, None, 0.0, out, Duration::ZERO)?;
+                self.gone.push((self.above.clone(), v, Instant::now() + out));
+            }
         }
-        self.out.sprites = list;
         Ok(())
     }
+    pub fn sprite_shift(&self, id: &str, now: Instant) -> f32 {
+        self.sprites.get(id).map_or(0.0, |s| s.x.value(now) - s.bounds.x)
+    }
+
+    /// During a resize the target slots may be half a button or more away from
+    /// what the user sees. Leave the gap around a disappearing icon inactive.
+    pub fn moving_slot(&self, x: f32, scale: f32, slot: f32, now: Instant) -> Option<Place> {
+        let centres = self.out.spots.iter().map(|spot| {
+            let dx = spot.pic.as_deref().map_or(0.0, |id| self.sprite_shift(id, now));
+            spot.r.cx() + dx / scale
+        });
+        closest_slot(x, slot, centres).map(Place::Chrome)
+    }
+
     /// Put a held sprite under the pointer.
-    pub fn carry(&self, key: &str, x: f32, k: f32) -> Result<()> {
-        if let Some((l, s)) = self.sprites.get(key).and_then(|l| Some((l.pic.as_ref()?, &l.sprite))) {
-            glide(&l.0, ((x - s.r.w / 2.0) * k).round(), (s.r.y * k).round(), None)?;
+    pub fn carry(&mut self, key: &str, x: f32, k: f32) -> Result<()> {
+        let x = self.sprite_x(x * k);
+        if let Some(live) = self.sprites.get_mut(key) {
+            if let Some((holder, _)) = &live.pic {
+                let left = (x - live.bounds.w * 0.5).round();
+                glide(holder, left, live.bounds.y, None)?;
+                live.x.set(left);
+                live.carried = true;
+            }
         }
         Ok(())
     }
@@ -921,7 +1029,7 @@ impl Page {
         if std::mem::replace(&mut self.turned, on) == on {
             return Ok(());
         }
-        match self.sprites.values().find(|l| l.sprite.draw == Drawn::Mark).and_then(|l| l.pic.as_ref()) {
+        match self.sprites.values().find(|l| l.draw == Drawn::Mark).and_then(|l| l.pic.as_ref()) {
             Some((_, l)) => go(&l.visual, h!("RotationAngleInDegrees"), None, if on { 45.0 } else { 0.0 }, cx.motion.panel(), Duration::ZERO),
             None => Ok(()),
         }
@@ -1021,7 +1129,7 @@ impl Page {
         })
     }
 
-    pub fn hover(&mut self, cx: &Cx, p: Option<Place>) -> Result<()> {
+    pub fn hover(&mut self, cx: &Cx, w: &What, p: Option<Place>) -> Result<()> {
         let k = cx.scale;
         let key = p.and_then(|p| self.spot(p)?.pic.as_ref()).filter(|key| !cx.motion.reduced && self.held.as_ref() != Some(key) && self.sprites.get(*key).is_some_and(|s| s.lift.is_some()));
         if key != self.raised.as_ref() {
@@ -1035,8 +1143,31 @@ impl Page {
             }
             self.raised = key.cloned();
         }
-        let glow = p.and_then(|p| self.spot(p).and_then(|s| Some((p, s.r, s.glow?))));
+        let glow = p.and_then(|p| {
+            let spot = self.spot(p)?;
+            let radius = spot.glow?;
+            // Keep the full close target for input and keyboard focus.
+            let r = if matches!(spot.act, crate::state::Act::CloseWindow(_)) && !cx.st.strong_contrast() { spot.r.center(18., 18.) } else { spot.r };
+            Some((p, r, radius))
+        });
         let (time, spring) = (cx.motion.content_in().mul_f32(0.6), cx.motion.feedback());
+        let marker = p.filter(|_| matches!(w, What::Windows(_))).and_then(|p| {
+            let spot = self.spot(p)?;
+            (spot.glow.is_none() && matches!(spot.act, crate::state::Act::Window(_))).then(|| (p, px(views::widgets::preview_marker(spot.r), k)))
+        });
+        // The list marker scrolls with the body. Grid markers stay in chrome.
+        if let Some((Place::Chrome(_), r)) = marker {
+            show_marker(cx, &mut self.marker, &self.root, (self.size.w, self.size.h), r, time)?;
+        } else if let Some(f) = &self.marker {
+            f.hide(time)?;
+        }
+        if let Some(b) = self.body.as_mut() {
+            if let Some((Place::Body(_), r)) = marker {
+                show_marker(cx, &mut b.marker, &b.scroller, (b.area.w * k, b.total * k), r, time)?;
+            } else if let Some(f) = &b.marker {
+                f.hide(time)?;
+            }
+        }
         // Within a list the highlight slides, across the page it does not.
         let near = |f: &Frame, r: Rect| {
             spring.filter(|_| {
@@ -1052,8 +1183,8 @@ impl Page {
                     self.hover = Some(f);
                 }
                 let f = self.hover.as_ref().unwrap();
-                let r = px(r, k);
-                f.go(r, q * k, near(f, r), time)?;
+                let (r, q) = if matches!(w, What::Island(_)) && !cx.st.strong_contrast() { bar_hover(r, q, self.size, k) } else { (px(r, k), q * k) };
+                f.go(r, q, near(f, r), time)?;
                 done[0] = true;
             }
             Some((Place::Body(_), r, q)) => {
@@ -1358,9 +1489,7 @@ impl Surface {
                 let f = Frame::new(cx.gfx, (px(r, cx.scale).w, px(r, cx.scale).h), (2.0 * cx.scale).round(), cx.st.pal.accent)?;
                 f.go(at, 12.0 * cx.scale, None, Duration::ZERO)?;
                 next.root.Children()?.InsertAtTop(&f.visual)?;
-                next.size = px(r, cx.scale);
-                self.glass.pin(&next.root, next.size.w, next.size.h)?;
-                self.glass.pin(&next.above, next.size.w, next.size.h)?;
+                next.pin(cx, &self.glass, what, px(r, cx.scale))?;
                 next.ring = Some(f);
             }
             next.paint(cx, &self.glass, what, r, false)?;
@@ -1370,7 +1499,8 @@ impl Surface {
                 for v in [&next.root, &next.above] {
                     fade(v, Some(0.0), 1.0, into, out.mul_f32(0.5))?;
                     // It opens up together with the glass.
-                    v.SetCenterPoint(Vector3 { X: next.size.w * ax, Y: next.size.h * ay, Z: 0.0 })?;
+                    let span = if v == &next.above { next.sprite_span } else { next.size.w };
+                    v.SetCenterPoint(Vector3 { X: span * ax, Y: next.size.h * ay, Z: 0.0 })?;
                     zoom(v, Some(0.985), 1.0, into)?;
                 }
             }
@@ -1427,6 +1557,103 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_slot_keeps_the_old_icon_still_and_the_neighbours_in_step_with_the_glass() {
+        use smooth_motion::Speed;
+        for k in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            for speed in [Speed::Relaxed, Speed::Normal, Speed::Snappy] {
+                let motion = Motion { speed, ..Motion::default() };
+                let span = 2560.;
+                let slot = 43.0 * k;
+                let width = |n: usize| ((n as f32 * 43.0 + 8.0) * k).round();
+                let icon = |i: usize, n: usize| {
+                    let x = 4.0 + 43.0 * (i as f32 + 0.5);
+                    sprite_rect(rect(x - 13.0, 6., 26., 26.), k, sprite_origin(span, width(n)))
+                };
+                for closed in [1, 4, 7] {
+                    let start = Instant::now();
+                    let mut glass = Animated::new(width(8));
+                    glass.go(start, width(7), motion.retreat());
+                    let outgoing = icon(closed, 8);
+                    for i in 0..8 {
+                        if i == closed {
+                            continue;
+                        }
+                        let old = icon(i, 8);
+                        let new = icon(if i < closed { i } else { i - 1 }, 7);
+                        assert_eq!((old.w, old.h), (new.w, new.h));
+                        let mut x = Animated::new(old.cx());
+                        x.go(start, new.cx(), motion.retreat());
+                        for ms in [0, 8, 16, 40, 80, 120, 200, 320, 550] {
+                            let t = start + Duration::from_millis(ms);
+                            let delta = (width(8) - glass.value(t)) * 0.5;
+                            let travel = if i < closed { delta } else { -delta };
+                            assert!((x.value(t) - old.cx() - travel).abs() <= 1.5);
+                            if ms == 0 {
+                                assert_eq!(x.value(t), old.cx());
+                                assert!((outgoing.cx() - x.value(t)).abs() >= slot - 1.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closing_gap_does_not_activate_a_neighbour() {
+        let start = Instant::now();
+        let mut left = Animated::new(20.);
+        let mut right = Animated::new(100.);
+        left.go(start, 40., Motion::default().retreat());
+        right.go(start, 80., Motion::default().retreat());
+        for ms in [0, 8, 24, 40, 80, 120, 320] {
+            let t = start + Duration::from_millis(ms);
+            let centres = [left.value(t), right.value(t)];
+            let hit = |x| closest_slot(x, 40., centres.into_iter());
+            assert_eq!(hit(centres[0]), Some(0));
+            assert_eq!(hit(centres[1]), Some(1));
+            if ms < 80 {
+                assert_eq!(hit(60.), None);
+            }
+        }
+        assert_eq!(closest_slot(25., 40., [40., 80.].into_iter()), Some(0));
+    }
+
+    #[test]
+    fn repeated_closes_preserve_velocity_and_reduced_motion_settles_immediately() {
+        let start = Instant::now();
+        let mut x = Animated::new(sprite_origin(1920., 480.));
+        let spring = Motion::default().retreat();
+        x.go(start, sprite_origin(1920., 440.), spring);
+        let next = start + Duration::from_millis(45);
+        let before = x.at(next);
+        x.go(next, sprite_origin(1920., 400.), spring);
+        assert_eq!(before, x.at(next));
+        let reduced = Motion { reduced: true, ..Motion::default() };
+        x.go(next, sprite_origin(1920., 360.), reduced.retreat());
+        assert_eq!(x.at(next), (780., 0.));
+        assert!(reduced.content_out().is_zero());
+    }
+
+    #[test]
+    fn bar_feedback_keeps_the_same_centre_and_never_extends_past_its_hit_box() {
+        for k in [1., 1.25, 1.5, 1.75, 2., 2.5, 3.] {
+            let page = px(rect(0., 0., 328., 46.), k);
+            let area = rect(0., 0., 328., 46.);
+            assert_eq!(bar_hover(area, 10., page, k).0, page);
+            for w in [20., 26., 30., 36., 48., 93.] {
+                let r = rect(11.25, 8., w, 30.);
+                let target = px(r, k);
+                let (fill, rad) = bar_hover(r, 10., page, k);
+                assert!((fill.cx() - target.cx()).abs() <= 0.5 && (fill.cy() - target.cy()).abs() <= 0.5);
+                assert!(fill.x >= target.x && fill.right() <= target.right() && fill.y >= target.y && fill.bottom() <= target.bottom());
+                assert!(rad <= fill.h / 2.);
+                assert!(fill.h <= (22. * k).ceil());
+            }
+        }
+    }
 
     #[test]
     fn pulse_keeps_the_icon_center_through_click_launch_and_minimize() {

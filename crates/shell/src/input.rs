@@ -540,14 +540,14 @@ impl App {
         // Another surface than before: that one loses its highlight.
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
-                let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, None));
+                let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, &s.what, None));
                 if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.magnify && !self.motion.reduced {
                     self.screens[k].magnify(None, self.motion);
                 }
             }
         }
         if let Some((_, slot, place)) = hit {
-            let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
+            let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, &s.what, place));
             if over_apps {
                 if matches!(was, Some((w, Slot::Bar(Island::Apps), _)) if w == win) {
                     if let Some((x, _)) = at {
@@ -2067,7 +2067,7 @@ impl App {
                     self.point(n, Some((x, y)));
                 } else if hit == over {
                     if let Some((_, slot, place)) = over {
-                        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
+                        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, &s.what, place));
                         // A track, window list or charge level can change without moving the mouse.
                         if let (Some(p), Some(tip)) = (place, self.shown.tip.as_mut()) {
                             if let Some((spot, r)) = self.screens[n].spot(slot, p) {

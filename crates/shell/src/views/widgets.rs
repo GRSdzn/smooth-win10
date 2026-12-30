@@ -18,12 +18,12 @@ const PROCESS_ROW: f32 = 32.0;
 const DISK_ROW: f32 = 76.;
 const TRANSPORT: f32 = 44.0;
 /// One window among those of an app.
-pub const PREVIEW: (f32, f32) = (242.0, 174.0);
+pub const PREVIEW: (f32, f32) = (192.0, HEADER + 108.0);
 pub const SHOT_RADIUS: f32 = 8.0;
-const FRAME: f32 = 8.0;
+const FRAME: f32 = 6.0;
 const GUTTER: f32 = 6.0;
-const ROW_H: f32 = 38.0;
-const HEADER: f32 = 34.0;
+const ROW_H: f32 = 32.0;
+const HEADER: f32 = 30.0;
 const CORNER: f32 = 10.0;
 
 #[derive(Debug)]
@@ -45,7 +45,7 @@ fn grid(count: usize, ctx: Ctx, max_height: f32, transport: bool, mode: WindowPr
     let cols = n.div_ceil(rows);
     let height = (max_height - pad - keys).max(1.0);
     if mode == WindowPreview::List || rows > 2 || available < 184.0 || height < (116.0 + GUTTER) * rows as f32 - GUTTER {
-        return Grid { size: (width.min(354.0), (n as f32 * ROW_H + pad + keys).min(max_height)), cols: 0 };
+        return Grid { size: (width.min(296.0), (n as f32 * ROW_H + pad + keys).min(max_height)), cols: 0 };
     }
     let h = (PREVIEW.1 + GUTTER) * rows as f32 - GUTTER;
     let w = (PREVIEW.0 + GUTTER) * cols as f32 - GUTTER;
@@ -544,49 +544,71 @@ enum Preview {
     Pixels,
 }
 
+fn preview_header_height(r: Rect) -> f32 {
+    if r.h <= ROW_H {
+        r.h
+    } else {
+        HEADER
+    }
+}
+
+/// The title icon starts at x + 8 in an 18 DIP slot. The pointer only
+/// lights its baseline, leaving the thumbnail and its full hit area intact.
+pub(crate) fn preview_marker(r: Rect) -> Rect {
+    let y = r.y + preview_header_height(r) * 0.5;
+    rect(r.x + 12., y + 10., 10., 2.)
+}
+
 fn preview(ui: &mut Ui, w: &Win, r: Rect, kind: Preview, player: Option<&Player>) {
     let c = ui.c;
     let active = w.hwnd == ui.st.active;
     let compact = r.h <= ROW_H;
-    let mut h = rect(r.x + 9.0, r.y, r.w - 14.0, if compact { r.h } else { HEADER });
-    let image = h.cut_left(18.0).center(17.0, 17.0);
+    let weight = if active { 600 } else { 500 };
+    let mut h = rect(r.x + 8.0, r.y, r.w - 10.0, preview_header_height(r));
+    let image = h.cut_left(18.0).center(16.0, 16.0);
     h.cut_left(8.0);
     let close = (kind != Preview::Carried).then(|| h.cut_right(26.0).center(24.0, 24.0));
     if let Some(close) = close {
         h.cut_right(4.0);
         if kind == Preview::Interactive {
-            let clipped = ui.p.measure(&w.title, 12.5, 500) > h.w;
+            let clipped = ui.p.measure(&w.title, 12.5, weight) > h.w;
+            let high_contrast = ui.st.strong_contrast();
             let spot = ui.spot(r, &w.title, CORNER, Act::Window(w.into()));
             if clipped {
                 spot.tip = Some(w.title.clone());
             }
             spot.role = Role::Radio(active);
-            ui.owned_spot(close, format!("{} {}", tr("Close"), w.title), 8.0, Act::CloseWindow(w.into()));
+            // No full-card hover or click ripple over live content.
+            if !high_contrast {
+                spot.glow = None;
+            }
+            ui.owned_spot(close, format!("{} {}", tr("Close"), w.title), close.h * 0.5, Act::CloseWindow(w.into()));
         }
         if compact && !ui.p.sees(r) {
             return;
         }
         if active {
-            ui.p.fill(r, CORNER, c.accent.alpha(if c.dark { 0.09 } else { 0.06 }));
-            ui.p.stroke(r.inset(0.5, 0.5), CORNER, 1.0, c.accent.alpha(0.36));
-        } else if !compact {
-            ui.p.fill(r, CORNER, c.card);
+            // A resting dot expands visually into the hover marker.
+            let mark = preview_marker(r);
+            ui.p.fill(mark.center(4., 2.), 1., c.accent);
         }
         ui.p.icon(g::CLOSE, close, 12.0, c.dim);
     }
     let owner = ui.st.owner.get(&w.hwnd);
     let icon = owner.map_or(IconRef::Glyph(g::WINDOW), |id| IconRef::App(id.clone()));
     ui.picture(&icon, image);
-    ui.text(&w.title, h, 12.5, 500, c.text);
+    ui.text(&w.title, h, 12.5, weight, c.text);
     if compact {
         return;
     }
-    let shot = rect(r.x + FRAME, r.y + HEADER, r.w - 2.0 * FRAME, r.h - HEADER - FRAME);
+    // The grid already supplies outer padding and space between windows.
+    let inset = if kind == Preview::Carried { FRAME } else { 0.0 };
+    let shot = rect(r.x + inset, r.y + HEADER, r.w - 2.0 * inset, r.h - HEADER - inset);
     if shot.h <= 0.0 || shot.w <= 0.0 {
         return;
     }
     // The source is aspect-fitted by DWM. Leave any spare space the
-    // colour of the card itself, including on portrait windows.
+    // colour of the panel itself, including on portrait windows.
     if ui.st.cfg.bar.window_preview != WindowPreview::Live {
         let side = (shot.h - 12.0).min(shot.w - 8.0).clamp(1.0, 52.0);
         ui.picture(&icon, shot.center(side, side));
@@ -749,6 +771,22 @@ mod tests {
     }
 
     #[test]
+    fn marker_stays_below_the_icon_and_above_live_content() {
+        for h in [ROW_H - 2., 116., PREVIEW.1] {
+            for k in [1., 1.25, 1.5, 1.75, 2., 2.5, 3.] {
+                let r = rect(8.5, 17.25, 210., h);
+                let icon = rect(r.x + 8., r.y, 18., preview_header_height(r)).center(16., 16.);
+                let mark = preview_marker(r);
+                assert_eq!(mark.cx(), icon.cx());
+                let mark = crate::surface::px(mark, k);
+                assert!(mark.y > crate::surface::px(icon, k).bottom());
+                assert!(mark.bottom() < ((r.y + preview_header_height(r)) * k).round());
+                assert!(mark.h >= 2.);
+            }
+        }
+    }
+
+    #[test]
     fn shared_executable_does_not_target_another_profile() {
         let mut st = example();
         st.owner.insert(2, "Work".into());
@@ -824,7 +862,8 @@ mod tests {
         st.cfg.home.media = false;
         assert_eq!(height, size(&st, ctx, &what).1 + TRANSPORT);
         st.cfg.home.media = true;
-        ctx.h = 300.0;
-        assert_eq!(size(&st, ctx, &what).1, 210.0);
+        assert_eq!(size(&st, ctx, &what), (204., 150. + TRANSPORT));
+        ctx.h = 270.0;
+        assert_eq!(size(&st, ctx, &what).1, 180.0);
     }
 }

@@ -629,6 +629,8 @@ impl Overlay {
                         // Returning to the Windows strip must never spring over a status line.
                         None if self.ctx.strip.is_some() && s.rect.y < r.y => None,
                         _ if held || unseen => None,
+                        // Move the glass and the slots on the same non-overshooting spring.
+                        _ if *i == Island::Apps && matches!((&s.what, &what), (What::Island(_), What::Island(_))) && r.w != s.rect.w => motion.retreat(),
                         None if r.w <= s.rect.w && r.h <= s.rect.h => motion.retreat(),
                         _ => motion.panel(),
                     };
@@ -1076,6 +1078,14 @@ impl Overlay {
             if !pose.accepts_input() {
                 return None;
             }
+            if matches!(f.what, What::Island(Island::Apps)) && !f.glass.settled(self.input_at) && f.page.held.is_none() {
+                let painted = f.glass.shape(self.input_at).rect;
+                let anchor = f.glass.anchor();
+                let scale = self.scale;
+                let (local, _) = pose.local(painted, anchor, (x * scale, y * scale), (painted.w, painted.h))?;
+                let lx = (local + (px(f.rect, scale).w - painted.w) * anchor.0) / scale;
+                return Some((s, f.page.moving_slot(lx, scale, st.cfg.bar.slot_width(), self.input_at)));
+            }
             let (lx, ly) = if matches!(f.what, What::Island(_)) && (pose != Pose::REST || !f.glass.settled(self.input_at)) {
                 let painted = f.glass.shape(self.input_at).rect;
                 pose.pinned_local(painted, px(f.rect, self.scale), f.glass.anchor(), (x * self.scale, y * self.scale), (f.rect.w, f.rect.h))?
@@ -1100,7 +1110,9 @@ impl Overlay {
     pub fn spot(&self, s: Slot, p: Place) -> Option<(&Spot, Rect)> {
         let f = self.surface(s)?;
         let (dx, dy) = self.page_offset(s);
-        Some((f.page.spot(p)?, f.page.place(p)?.offset(f.rect.x + dx, f.rect.y + dy)))
+        let spot = f.page.spot(p)?;
+        let shift = spot.pic.as_deref().map_or(0.0, |id| f.page.sprite_shift(id, self.input_at) / self.scale);
+        Some((spot, f.page.place(p)?.offset(f.rect.x + dx + shift, f.rect.y + dy)))
     }
     pub fn banner_fits_row(&self, st: &State) -> bool {
         let minimum = views::bar::MIN_BANNER;
@@ -1112,20 +1124,16 @@ impl Overlay {
         self.bar.iter().find(|b| b.0 == i).map(|b| b.1.rect)
     }
 
+    fn lens_x(&self, x: f32) -> f32 {
+        self.surface(Slot::Bar(Island::Apps)).map_or(x * self.scale, |s| s.page.sprite_x((x - s.rect.x) * self.scale))
+    }
+
     /// The pointer is over the apps, at `x` in units of the interface, or no longer there.
     pub fn magnify(&self, x: Option<f32>, motion: Motion) {
-        let _ = match x {
-            Some(x) => {
-                let left = self.island(Island::Apps).map_or(0.0, |r| r.x);
-                self.lens.follow((x - left) * self.scale)
-            }
-            None => Ok(()),
-        }
-        .and_then(|_| self.lens.strength(x.is_some() as u8 as f32, motion.popover()));
+        let _ = x.map_or(Ok(()), |x| self.lens.follow(self.lens_x(x))).and_then(|_| self.lens.strength(x.is_some() as u8 as f32, motion.popover()));
     }
     pub fn lens_to(&self, x: f32) {
-        let left = self.island(Island::Apps).map_or(0.0, |r| r.x);
-        let _ = self.lens.follow((x - left) * self.scale);
+        let _ = self.lens.follow(self.lens_x(x));
     }
 
     pub fn levels(&self, v: &[f32; 5], time: Duration) {

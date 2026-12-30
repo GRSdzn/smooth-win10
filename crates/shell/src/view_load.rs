@@ -221,6 +221,23 @@ fn preview_cycles() -> Result<()> {
         }
         assert!(out.spots.iter().filter_map(|s| if let Act::Window(h) = s.act { Some(h.hwnd) } else { None }).eq(expected.iter().copied()));
         assert!(out.spots.iter().filter_map(|s| if let Act::CloseWindow(h) = s.act { Some(h.hwnd) } else { None }).eq(expected.iter().copied()));
+        // Hover geometry never shrinks the activation area or covers the close button.
+        for spot in &out.spots {
+            match spot.act {
+                Act::Window(_) => {
+                    assert!(spot.glow.is_none());
+                    let mark = views::widgets::preview_marker(spot.r);
+                    assert!(spot.r.contains(mark.cx(), mark.cy()));
+                    assert!(mark.bottom() < spot.r.bottom());
+                    assert!(out.thumbs.iter().all(|(_, shot)| !shot.contains(mark.cx(), mark.cy())));
+                }
+                Act::CloseWindow(_) => {
+                    assert_eq!(spot.r.w, spot.r.h);
+                    assert_eq!(spot.glow, Some(spot.r.h / 2.0));
+                }
+                _ => {}
+            }
+        }
         targets += out.spots.len();
         thumbnails += out.thumbs.len();
         drop(out);

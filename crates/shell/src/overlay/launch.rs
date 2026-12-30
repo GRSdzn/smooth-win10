@@ -11,6 +11,15 @@ fn icon_rect(button: Rect, target: Rect, current: Rect, anchor: (f32, f32), pose
 }
 
 impl Overlay {
+    // The title-bar minimize button also works when the dock is hidden.
+    // Use its resting layout, never the translated off-screen position.
+    pub(crate) fn resting_icon(&self, id: &str) -> Option<Rect> {
+        let bar = self.surface(Slot::Bar(Island::Apps))?;
+        let icon = bar.page.out.sprites.iter().find(|s| s.magnify && s.key == id)?;
+        let r = px(icon.r.offset(bar.rect.x, bar.rect.y), self.scale);
+        (r.cx() >= 0. && r.cy() >= 0. && r.cx() < self.m.w as f32 && r.cy() < self.m.h as f32).then(|| r.offset(self.m.x as f32, self.m.y as f32))
+    }
+
     pub(crate) fn launch_origin(&self, id: &str, direct: Option<Rect>) -> Option<Rect> {
         if self.kept_off || self.demo.is_some() || !self.side.shows(Island::Apps) {
             return None;
@@ -18,6 +27,7 @@ impl Overlay {
         let bar = self.surface(Slot::Bar(Island::Apps))?;
         let source = bar.page.out.sprites.iter().find(|s| s.key == id).map(|s| s.r.offset(bar.rect.x, bar.rect.y)).or(direct)?;
         let mut r = px(source, self.scale);
+        r.x += bar.page.sprite_shift(id, self.input_at);
         let pose = self.input_pose(Island::Apps, self.input_at);
         if !pose.accepts_input() {
             return None;

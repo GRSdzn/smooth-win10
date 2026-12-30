@@ -146,7 +146,7 @@ pub enum Drawn {
     /// A window outline for apps with no usable Windows icon.
     Window,
     Browser,
-    Dot(Color),
+    Plate(Color, f32),
     /// The mark of Start.
     Mark,
 }
@@ -155,7 +155,7 @@ impl PartialEq for Drawn {
         match (self, o) {
             (Drawn::Icon(a, x), Drawn::Icon(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Drawn::Window, Drawn::Window) | (Drawn::Browser, Drawn::Browser) => true,
-            (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
+            (Drawn::Plate(a, x), Drawn::Plate(b, y)) => a == b && x == y,
             (Drawn::Mark, Drawn::Mark) => true,
             _ => false,
         }
@@ -547,7 +547,7 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
             p.fill(rect(frame.x + 1.5, frame.y + r.h * 0.21, frame.w - 3.0, frame.h - r.h * 0.21 - 1.5), 1.8, c.card.mix(c.text, 0.75));
             p.circle(frame.x + 3.0, frame.y + r.h * 0.105, 0.8, c.text);
         }
-        Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
+        Drawn::Plate(col, radius) => p.fill(r, *radius, *col),
         // Four drops around a point.
         Drawn::Mark => {
             for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {

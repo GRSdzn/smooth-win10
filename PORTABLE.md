@@ -1,10 +1,16 @@
-# Smooth Win10 · 0.3.0-beta.13
+# Smooth Win10 · 0.3.0-beta.14
 
 Windows 10 x64 · [Project](https://github.com/GRSdzn/smooth-win10) · [Original Smooth](https://github.com/fursonek/smooth/tree/v0.5.0) · [GPL-3.0-only](LICENSE)
 
 ## English
 
 To try it alongside Windows, extract the ZIP to a writable folder and run **SmoothWin10.exe**. This unsigned beta replaces the primary taskbar only if you enable replacement. **Ctrl+Alt+F9** brings Windows back. Choose **Settings → General → Language** to change it.
+
+### New in beta.14
+
+- When you close the last window of an unpinned app, its icon fades in place. The other icons move with the dock, and clicks follow the moving buttons.
+- Window previews are smaller and have a single frame. A short line marks the active window.
+- On supported windows, minimize and restore animations use the app icon as their endpoint, even when you minimize from the title bar.
 
 ### New in beta.13
 
@@ -130,6 +136,12 @@ Close Smooth before moving or updating it. Keep the adjacent `.data` folder for 
 
 Распакуйте ZIP в папку с правом записи и запустите **SmoothWin10.exe**. У бета-версии нет цифровой подписи. Замена основной панели Windows включается отдельно. Чтобы вернуть её, нажмите **Ctrl+Alt+F9**. Изменить язык можно в разделе **Настройки → Общие → Язык**.
 
+### Новое в beta.14
+
+- Когда вы закрываете последнее окно незакреплённого приложения, его значок плавно исчезает на месте. Соседние значки сдвигаются вместе с краями панели. Области нажатия следуют за значками.
+- Миниатюры окон стали компактнее. Убрали вложенные рамки, а активное окно отметили короткой линией.
+- В поддерживаемых приложениях окно сворачивается к своему значку и разворачивается из него. Это работает и при сворачивании кнопкой в заголовке окна.
+
 ### Новое в beta.13
 
 - Перед скрытием панели Windows Smooth проверяет, что она принадлежит системному Проводнику. На небольших экранах с высоким масштабом элементы подстраиваются под доступное место, сохраняя настройку масштаба.
@@ -253,6 +265,12 @@ Smooth скрывает основную панель Windows после пер�
 ## Polski
 
 Rozpakuj ZIP do folderu z prawem zapisu i uruchom **SmoothWin10.exe**. Ta wersja beta nie ma podpisu cyfrowego. Zastępowanie głównego paska Windows włącza się osobno. **Ctrl+Alt+F9** przywraca pasek Windows. Język zmienisz w sekcji **Ustawienia → Ogólne → Język**.
+
+### Nowości w beta.14
+
+- Po zamknięciu ostatniego okna nieprzypiętej aplikacji jej ikona zanika w miejscu. Sąsiednie ikony i ich obszary kliknięcia przesuwają się razem z krawędziami paska.
+- Podglądy okien są mniejsze i mają pojedynczą ramkę. Krótka linia wskazuje aktywne okno.
+- W obsługiwanych aplikacjach okno minimalizuje się do swojej ikony i rozwija się z niej. Działa to również po kliknięciu przycisku minimalizacji na pasku tytułu.
 
 ### Nowości w beta.13
 

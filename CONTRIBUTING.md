@@ -76,8 +76,8 @@ Use `--check-notifications` to check access without reading the message list, an
 For a running portable copy, Windows PowerShell x64 can count Smooth's UI surfaces without sending anything. The optional switch posts one silent local notification through Windows PowerShell. It removes only the tag it created. Close menus, leave full screen and enable Windows messages and visible banner text in Smooth before testing.
 
 ```powershell
-.\test-notifications.ps1 -Executable .\out\0.3.0-beta.13\SmoothWin10.exe
-.\test-notifications.ps1 -Executable .\out\0.3.0-beta.13\SmoothWin10.exe -SendLocalTest
+.\test-notifications.ps1 -Executable .\out\0.3.0-beta.14\SmoothWin10.exe
+.\test-notifications.ps1 -Executable .\out\0.3.0-beta.14\SmoothWin10.exe -SendLocalTest
 ```
 
 The test checks the Windows history tag and the visible banner control on the matching process. It searches all Smooth surfaces because the first window can be the transparent display layer. `FirstObservedMs` is the time to the first positive UI Automation sample. It includes the sampling delay and is independent of when the physical display presents the frame. A missing match can also mean the panel is busy, the banner text is hidden, the sender is muted or banners are paused. Check those conditions separately. The test does not send anything to a contact.
@@ -87,7 +87,7 @@ The test checks the Windows history tag and the visible banner control on the ma
 From Windows PowerShell, select the exact portable build already running on your desktop.
 
 ```powershell
-.\measure-win10.ps1 -Executable .\out\0.3.0-beta.13\SmoothWin10.exe -Seconds 300 -Interval 5 -Gpu
+.\measure-win10.ps1 -Executable .\out\0.3.0-beta.14\SmoothWin10.exe -Seconds 300 -Interval 5 -Gpu
 ```
 
 The script reads counters for processes of that executable in the current session. It writes no files and starts no panel. Keep replacement mode and notification access unchanged during a sample. If a reader or watchdog starts or exits, take another sample with the new process set.
@@ -101,7 +101,7 @@ Report both the share of all logical processors and the equivalent share of one 
 Start with a maximized window on the primary display. Repeat with two windows [snapped by Windows](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-iswindowarranged) to opposite sides before sampling. The probe picks the pair once and checks both process owners on every observation. Run this check in the existing mode. Move the pointer to the edge, let the bar appear, move away, then reverse direction during a transition. Repeat with a second app. Run preview and replacement as separate samples on a test desktop.
 
 ```powershell
-.\measure-win10.ps1 -Executable .\out\0.3.0-beta.13\SmoothWin10.exe -Seconds 30 -WorkArea
+.\measure-win10.ps1 -Executable .\out\0.3.0-beta.14\SmoothWin10.exe -Seconds 30 -WorkArea
 ```
 
 The check restores the [thread’s DPI context](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setthreaddpiawarenesscontext) after each sample. It reads the [primary work area](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-monitorinfo) and [visible window bounds](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute) in physical pixels. It never changes the work area or switches apps. If the foreground window is not maximized on the primary display at the first sample, the probe looks once for a visible maximized window behind it. `BackgroundSamples` counts observations of that fallback. A maximized foreground window always takes priority. The report excludes window titles, identifiers and content.

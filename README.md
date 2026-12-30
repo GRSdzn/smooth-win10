@@ -3,24 +3,30 @@
 <p align="center"><strong>English</strong> &nbsp;·&nbsp; <a href="README.ru.md">Русский</a> &nbsp;·&nbsp; <a href="README.pl.md">Polski</a></p>
 
 <p align="center"><strong>A floating taskbar that leaves your wallpaper in view.</strong><br>
-Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.3.0-beta.13 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
+Windows 10 x64 &nbsp; · &nbsp; Rust &nbsp; · &nbsp; 0.3.0-beta.14 &nbsp; · &nbsp; <a href="LICENSE">GPL-3.0-only</a></p>
 
 ![CPU graph on the left, Start and running apps in the centre, status and clock on the right](docs/images/bar-en.png)
 
 Smooth Win10 brings [fursonek’s Smooth](https://github.com/fursonek/smooth) to Windows 10. Start and your apps sit in the centre, with sound and the clock on the right. New profiles hide the bar automatically. Pause at the bottom edge to reveal it. If the Windows taskbar is still visible, pause just above it.
 
-**[Download for Windows 10 x64](https://github.com/GRSdzn/smooth-win10/releases/tag/win10-v0.3.0-beta.13)**
+**[Download for Windows 10 x64](https://github.com/GRSdzn/smooth-win10/releases/tag/win10-v0.3.0-beta.14)**
 
-To try it alongside Windows, extract **SmoothWin10-0.3.0-beta.13-x64.zip** to a writable folder and run **SmoothWin10.exe**. This unsigned beta replaces the primary taskbar only if you enable replacement. **Ctrl+Alt+F9** brings Windows back.
+To try it alongside Windows, extract **SmoothWin10-0.3.0-beta.14-x64.zip** to a writable folder and run **SmoothWin10.exe**. This unsigned beta replaces the primary taskbar only if you enable replacement. **Ctrl+Alt+F9** brings Windows back.
+
+## New in beta.14
+
+- When you close the last window of an unpinned app, its icon fades in place. The other icons move with the dock, and clicks follow the moving buttons.
+- Window previews are smaller and have a single frame. A short line marks the active window.
+- On supported windows, minimize and restore animations use the app icon as their endpoint, even when you minimize from the title bar.
+
+<details>
+<summary>Earlier changes</summary>
 
 ## New in beta.13
 
 - Smooth checks the owner of the Windows taskbar before hiding it. On small screens and at high scaling, the layout adjusts to the available space without changing the saved zoom.
 - If a damaged profile has a different recovery copy already, Smooth leaves both files untouched. Back them up before repairing the profile.
 - A new profile follows the Windows display language. Russian and Polish are available alongside the English fallback. Your previous selection takes priority.
-
-<details>
-<summary>Earlier changes</summary>
 
 ## New in beta.12
 
